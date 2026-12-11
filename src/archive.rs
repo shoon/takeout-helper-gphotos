@@ -1652,16 +1652,25 @@ mod tests {
         drop(second);
         assert_eq!(pool.outstanding.load(Ordering::SeqCst), 0);
 
-        // A pool holding everything statvfs reports as free must refuse more.
-        let available = get_available_disk_space(temp_dir.path()).unwrap();
-        pool.outstanding.store(available, Ordering::SeqCst);
+        // A pool already holding at least everything statvfs reports as free
+        // must refuse more. Free space on a shared disk moves between two
+        // statvfs reads (other tests delete their temp dirs in parallel), so
+        // the pool is filled past any value the second read can return.
+        pool.outstanding.store(u64::MAX, Ordering::SeqCst);
         let refused = SpaceReservation::take(Some(&pool), temp_dir.path(), 1);
         assert!(matches!(refused, Err(ArchiveError::LimitExceeded(_))));
         assert_eq!(
             pool.outstanding.load(Ordering::SeqCst),
-            available,
+            u64::MAX,
             "a refused reservation must not change the pool"
         );
+
+        // The boundary itself, against a fixed snapshot: exactly full refuses.
+        let fixed = SpacePool::default();
+        fixed.outstanding.store(100, Ordering::SeqCst);
+        assert_eq!(fixed.reserve(100, 1), Err(100));
+        assert_eq!(fixed.reserve(101, 1), Ok(()));
+        assert_eq!(fixed.outstanding.load(Ordering::SeqCst), 101);
     }
 
     /// Concurrent admissions must not all pass against the same outstanding
