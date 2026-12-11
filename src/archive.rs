@@ -280,11 +280,7 @@ fn is_safe_path(path: &str) -> bool {
         }
     }
 
-    if depth > MAX_DEPTH {
-        return false;
-    }
-
-    true
+    depth <= MAX_DEPTH
 }
 
 /// Check available disk space in bytes
