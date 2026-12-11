@@ -5,6 +5,8 @@ All notable changes to this project will be documented here. Releases follow
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-11
+
 - Update serde_json to 1.0.157, resolving RUSTSEC-2026-0649 and
   RUSTSEC-2026-0650.
 - Update zip to 9.7.3, tzf-rs to 2.3.0 and its bundled timezone boundary
