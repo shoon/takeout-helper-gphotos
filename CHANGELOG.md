@@ -5,6 +5,11 @@ All notable changes to this project will be documented here. Releases follow
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-11
+
+- Fix a crash while pairing media with sidecars when a file name contains
+  non-English letters (#20).
+
 ## [0.1.5] - 2026-12-11
 
 - Update serde_json to 1.0.157, resolving RUSTSEC-2026-0649 and
