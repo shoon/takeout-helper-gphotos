@@ -440,6 +440,7 @@ Used by:
 - ctutils 0.4.7 (https://github.com/RustCrypto/utils)
 - encode_unicode 1.0.0 (https://github.com/tormol/encode_unicode)
 - zeroize 1.9.0 (https://github.com/RustCrypto/utils)
+- zeroize_derive 1.5.0 (https://github.com/RustCrypto/utils)
 
 License text:
 
@@ -4770,6 +4771,7 @@ Used by:
 - proc-macro2 1.0.107 (https://github.com/dtolnay/proc-macro2)
 - quote 1.0.47 (https://github.com/dtolnay/quote)
 - rand 0.10.4 (https://github.com/rust-random/rand)
+- rustc-hash 2.1.4 (https://github.com/rust-lang/rustc-hash)
 - rustversion 1.0.23 (https://github.com/dtolnay/rustversion)
 - serde 1.0.229 (https://github.com/serde-rs/serde)
 - serde_core 1.0.229 (https://github.com/serde-rs/serde)
