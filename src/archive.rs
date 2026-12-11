@@ -1226,9 +1226,13 @@ impl ArchiveGroup {
 
 /// Strip a recognised archive extension, returning the remaining stem.
 fn strip_archive_extension(name: &str) -> Option<&str> {
-    let lower = name.to_lowercase();
+    // Match the ASCII extension on the original bytes, so the stem is always
+    // cut at a character boundary of `name` itself.
+    let bytes = name.as_bytes();
     for ext in [".tar.gz", ".tgz", ".zip"] {
-        if lower.ends_with(ext) {
+        if bytes.len() >= ext.len()
+            && bytes[bytes.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+        {
             return Some(&name[..name.len() - ext.len()]);
         }
     }
@@ -1348,6 +1352,16 @@ pub fn report_split_archives(groups: &[ArchiveGroup]) {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// Archive names are matched on bytes, so non-English names never panic.
+    #[test]
+    fn test_strip_archive_extension_non_ascii() {
+        assert_eq!(strip_archive_extension("Фото-001.zip"), Some("Фото-001"));
+        assert_eq!(strip_archive_extension("Фото-001.TAR.GZ"), Some("Фото-001"));
+        assert_eq!(strip_archive_extension("а.tgz"), Some("а"));
+        assert_eq!(strip_archive_extension("Фото"), None);
+        assert_eq!(strip_archive_extension("ип"), None);
+    }
 
     /// `TempDir::create_inside` must create a subdirectory and delete only that.
     #[test]

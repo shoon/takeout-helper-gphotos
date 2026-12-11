@@ -434,7 +434,9 @@ pub fn is_media_extension(ext: &str) -> bool {
 
 /// True when `name` (any case) ends in `.json`.
 fn is_json_name(name: &str) -> bool {
-    name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(".json")
+    // Compare bytes: slicing the str at `len - 5` panics when that offset
+    // falls inside a multi-byte character, as in many non-English names.
+    name.len() >= 5 && name.as_bytes()[name.len() - 5..].eq_ignore_ascii_case(b".json")
 }
 
 /// True when `name` is a Takeout housekeeping JSON rather than a media sidecar.
@@ -1026,6 +1028,24 @@ mod tests {
     #[test]
     fn rejects_non_json() {
         assert!(derive_sidecar_target("IMG_0001.jpg").is_none());
+    }
+
+    /// Issue #20: a name whose fifth-last byte falls inside a multi-byte
+    /// character must be checked without panicking.
+    #[test]
+    fn non_ascii_names_do_not_panic() {
+        let name = "abcd\u{430}1234"; // Cyrillic 'а' spans bytes 4..6 of 10
+        assert!(!name.is_char_boundary(name.len() - 5));
+        assert!(!is_json_name(name));
+        assert!(derive_sidecar_target(name).is_none());
+        assert!(derive_sidecar_target("Фото.jpg").is_none());
+
+        assert!(is_json_name("Фото.jpg.json"));
+        assert_eq!(derive("Фото.jpg.json"), ("Фото.jpg".to_string(), None));
+        assert_eq!(
+            derive("Фото.jpg.supplemental-metadata.json"),
+            ("Фото.jpg".to_string(), None)
+        );
     }
 
     #[test]
