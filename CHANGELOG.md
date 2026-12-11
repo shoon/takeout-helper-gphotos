@@ -5,6 +5,15 @@ All notable changes to this project will be documented here. Releases follow
 
 ## [Unreleased]
 
+- Update serde_json to 1.0.157, resolving RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650.
+- Update zip to 9.7.3, tzf-rs to 2.3.0 and its bundled timezone boundary
+  data, flate2 to 1.1.11, log to 0.4.35, and rand to 0.10.4.
+- Update the dependency-review action to 5.0.1.
+- Refresh third-party notices for the updated dependency set.
+- Simplify the archive path depth check flagged by clippy's `needless_bool`
+  lint on current stable Rust.
+
 ## [0.1.4] - 2026-10-31
 
 - Update zip to 9.2.0, resolving RUSTSEC-2026-0367, RUSTSEC-2026-0368, and
