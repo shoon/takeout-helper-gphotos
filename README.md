@@ -237,7 +237,7 @@ Google Takeout, and Google are trademarks of Google LLC. See
 
 ## License
 
-Copyright 2026 Shaun Murphy
+Copyright 2026 ncdents, LLC.
 
 Licensed under the [Apache License 2.0](LICENSE). The software is distributed
 on an **AS IS** basis, without warranties or conditions of any kind. See

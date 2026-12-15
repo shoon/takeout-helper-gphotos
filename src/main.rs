@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Shaun Murphy
+// Copyright 2026 ncdents, LLC.
 
 use clap::{ArgAction, Parser, ValueEnum, error::ErrorKind};
 use log::{debug, warn};
