@@ -71,7 +71,7 @@ first-party Rust files should begin with:
 ```rust
 // SPDX-License-Identifier: Apache-2.0
 //
-// Copyright 2026 Shaun Murphy
+// Copyright 2026 ncdents, LLC.
 ```
 
 By contributing, you agree that your contribution is licensed under the Apache

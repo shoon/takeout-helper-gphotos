@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Shaun Murphy
+// Copyright 2026 ncdents, LLC.
 
 #[test]
 fn test_shutdown_flag_round_trip() {

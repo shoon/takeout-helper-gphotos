@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Shaun Murphy
+// Copyright 2026 ncdents, LLC.
 
 use indicatif::{ProgressBar, ProgressStyle};
 use log::{debug, error, info, warn};

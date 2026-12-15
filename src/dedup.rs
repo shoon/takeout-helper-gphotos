@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Shaun Murphy
+// Copyright 2026 ncdents, LLC.
 
 //! Content hashing helpers shared by the organizer, the manifest and `--verify`.
 //!
