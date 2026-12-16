@@ -7,7 +7,7 @@ use log::{debug, error, info, warn};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, LazyLock, Mutex};
 
@@ -58,6 +58,17 @@ impl OrganizeMode {
         }
     }
 }
+
+/// Name of the default scratch parent inside the output directory. An album
+/// with this name gets an `_album` suffix so it never shares that directory.
+pub const DEFAULT_SCRATCH_DIR: &str = "temp";
+
+/// Prefix of the hidden files the organizer writes before publishing them
+/// under their final name. A file with this prefix is always incomplete.
+pub const PARTIAL_FILE_PREFIX: &str = ".gphotos-partial-";
+
+/// Counter that keeps partial file names unique within this process.
+static PARTIAL_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Longest album directory name we will create, in bytes.
 const MAX_ALBUM_NAME_LEN: usize = 100;
@@ -116,7 +127,11 @@ pub fn sanitize_album_name(name: &str) -> Option<String> {
     let lower = cleaned.to_lowercase();
     let stem = lower.split('.').next().unwrap_or(lower.as_str());
     let looks_like_a_year = cleaned.len() == 4 && cleaned.bytes().all(|b| b.is_ascii_digit());
-    if RESERVED_DEVICE_NAMES.contains(&stem) || lower == UNKNOWN_DATE_DIR || looks_like_a_year {
+    if RESERVED_DEVICE_NAMES.contains(&stem)
+        || lower == UNKNOWN_DATE_DIR
+        || lower == DEFAULT_SCRATCH_DIR
+        || looks_like_a_year
+    {
         return Some(format!("{}_album", cleaned));
     }
 
@@ -193,6 +208,8 @@ pub enum OrganizerError {
     FileCopy(String),
     TimestampParse(String),
     FileSystemMetadata(String),
+    /// A shutdown request stopped the copy. Nothing was left behind.
+    Interrupted,
 }
 
 impl std::fmt::Display for OrganizerError {
@@ -206,6 +223,7 @@ impl std::fmt::Display for OrganizerError {
             OrganizerError::FileSystemMetadata(msg) => {
                 write!(f, "file system metadata error: {}", msg)
             }
+            OrganizerError::Interrupted => write!(f, "interrupted by shutdown request"),
         }
     }
 }
@@ -243,6 +261,37 @@ impl From<Option<DateTime<Utc>>> for PhotoDate {
             Some(d) => PhotoDate::Known(d),
             None => PhotoDate::Unknown,
         }
+    }
+}
+
+/// Where a file's resolved date came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateSource {
+    /// `photoTakenTime` or `creationTime` from the file's sidecar.
+    Sidecar,
+    /// The still image of the same Live Photo.
+    LivePhoto,
+    /// The file's modification time, as preserved from the archive entry.
+    /// Weaker than the others: it is only as good as what the archive stored.
+    FileTime,
+    /// No trustworthy date.
+    None,
+}
+
+impl DateSource {
+    /// The value the manifest stores.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DateSource::Sidecar => "sidecar",
+            DateSource::LivePhoto => "live-photo",
+            DateSource::FileTime => "file-time",
+            DateSource::None => "none",
+        }
+    }
+
+    /// Whether the date came from Takeout metadata and not from a file time.
+    fn is_from_metadata(self) -> bool {
+        matches!(self, DateSource::Sidecar | DateSource::LivePhoto)
     }
 }
 
@@ -301,8 +350,18 @@ pub struct FileOutcome {
     pub date: PhotoDate,
     /// What was done with the file.
     pub disposition: Disposition,
-    /// blake3 content hash of the source, hex encoded, when one was computed.
+    /// blake3 content hash of the organized file, hex encoded, when one was
+    /// computed.
     pub hash: Option<String>,
+    /// blake3 hash the source had when it came out of the archive, hex
+    /// encoded, when the caller supplied one.
+    pub source_hash: Option<String>,
+    /// Where the date came from.
+    pub date_source: DateSource,
+    /// An earlier run's copy of this file, placed before its sidecar date was
+    /// known. This run filed the file again under the right date; the older
+    /// copy is left in place for the user to remove.
+    pub superseded: Option<PathBuf>,
     /// Additional copies made under album folders (`date-album` mode).
     pub album_copies: Vec<PathBuf>,
     /// JSON sidecars copied next to the media file (`--copy-sidecars`).
@@ -329,6 +388,9 @@ impl FileOutcome {
             date: PhotoDate::Unknown,
             disposition,
             hash: None,
+            source_hash: None,
+            date_source: DateSource::None,
+            superseded: None,
             album_copies: Vec::new(),
             sidecars: Vec::new(),
             warnings: Vec::new(),
@@ -375,6 +437,49 @@ pub struct OrganizeSummary {
     /// (content hash, destination) for every file placed in this run, ready to
     /// be written to the resume manifest.
     pub records: Vec<(String, PathBuf)>,
+    /// The same placements with their source hashes, plus resumed files whose
+    /// manifest entry gains a source hash in this run.
+    pub placements: Vec<Placed>,
+    /// (source, destination) for every placed file dated from its file
+    /// modification time alone.
+    pub file_time_dated: Vec<(PathBuf, PathBuf)>,
+    /// (new destination, older copy) for every file this run filed again
+    /// because it now has a sidecar date. The older copy is still on disk.
+    pub superseded: Vec<(PathBuf, PathBuf)>,
+}
+
+/// One manifest record produced by the organizer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    /// Hash of the organized file.
+    pub hash: String,
+    /// Hash the source had when it came out of the archive, when known.
+    pub source_hash: Option<String>,
+    /// Where the file is in the library.
+    pub destination: PathBuf,
+    /// How the file was dated, when this run resolved it.
+    pub date_source: Option<DateSource>,
+}
+
+impl Placed {
+    /// The manifest record an outcome produces, if any. A resumed file yields
+    /// one only when it adds a source hash the manifest does not have yet.
+    fn from_outcome(outcome: &FileOutcome) -> Option<Placed> {
+        let records = match outcome.disposition {
+            Disposition::Organized | Disposition::Duplicate => true,
+            Disposition::Resumed => outcome.source_hash.is_some(),
+            _ => false,
+        };
+        let hash = outcome.hash.clone()?;
+        records.then(|| Placed {
+            hash,
+            source_hash: outcome.source_hash.clone(),
+            destination: outcome.destination.clone(),
+            // A resumed entry keeps the date source it was recorded with.
+            date_source: (outcome.disposition != Disposition::Resumed)
+                .then_some(outcome.date_source),
+        })
+    }
 }
 
 impl OrganizeSummary {
@@ -384,12 +489,18 @@ impl OrganizeSummary {
     }
 
     fn record(&mut self, outcome: FileOutcome) {
+        if let Some(placed) = Placed::from_outcome(&outcome) {
+            self.placements.push(placed);
+        }
         let FileOutcome {
             source,
             destination,
             date,
             disposition,
             hash,
+            source_hash: _,
+            date_source,
+            superseded,
             album_copies,
             sidecars,
             warnings,
@@ -412,6 +523,13 @@ impl OrganizeSummary {
         if disposition.places_a_file() && !date.is_known() {
             self.unknown_date += 1;
             self.undated.push((source.clone(), destination.clone()));
+        }
+        if let Some(older) = superseded {
+            self.superseded.push((destination.clone(), older));
+        }
+        if disposition.places_a_file() && date_source == DateSource::FileTime {
+            self.file_time_dated
+                .push((source.clone(), destination.clone()));
         }
 
         self.album_copies += album_copies.len();
@@ -457,6 +575,19 @@ pub struct OrganizeOptions<'a> {
     /// in the manifest. Costs nothing extra: the hash is taken from the bytes
     /// as they are copied.
     pub record_manifest: bool,
+    /// Hash each source file had when it came out of its archive, keyed by
+    /// scratch path. With these, resume recognises a file whatever the
+    /// metadata phase wrote into it, and needs no extra read to do so.
+    pub source_hashes: Option<&'a HashMap<PathBuf, [u8; 32]>>,
+    /// Called for every manifest record as soon as its file is in place, so
+    /// the caller can save the manifest while the run is still going.
+    pub on_placed: Option<&'a (dyn Fn(&Placed) + Sync)>,
+    /// Place the primary copy with a hard link to the scratch file when both
+    /// are on one filesystem, falling back to a copy when they are not. No
+    /// bytes move, and the library needs no second copy's worth of disk. Only
+    /// valid when the scratch tree is deleted after the run: until then the
+    /// two names share one file.
+    pub link_from_scratch: bool,
 }
 
 impl Default for OrganizeOptions<'_> {
@@ -470,6 +601,9 @@ impl Default for OrganizeOptions<'_> {
             skip_derivatives: false,
             resume: None,
             record_manifest: false,
+            source_hashes: None,
+            on_placed: None,
+            link_from_scratch: false,
         }
     }
 }
@@ -499,6 +633,18 @@ pub struct OrganizeContext {
     planned: Mutex<HashMap<PathBuf, PathBuf>>,
 }
 
+/// Ownership of one in-flight destination name; see [`OrganizeContext::claim`].
+struct ClaimGuard<'a> {
+    context: &'a OrganizeContext,
+    path: PathBuf,
+}
+
+impl Drop for ClaimGuard<'_> {
+    fn drop(&mut self) {
+        self.context.release(&self.path);
+    }
+}
+
 impl OrganizeContext {
     pub fn new() -> Self {
         Self::default()
@@ -506,13 +652,17 @@ impl OrganizeContext {
 
     /// Try to become the writer of `path`.
     ///
-    /// Returns `true` if this thread now owns the name (and must call
-    /// [`Self::release`] when done). Returns `false` after waiting for the
-    /// current owner to finish, at which point the file on disk is complete.
-    fn claim(&self, path: &Path) -> bool {
+    /// Returns a guard if this thread now owns the name; dropping the guard
+    /// releases it, also when the owner panics. Returns `None` after waiting
+    /// for the current owner to finish, at which point the file on disk is
+    /// complete.
+    fn claim(&self, path: &Path) -> Option<ClaimGuard<'_>> {
         let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
         if inflight.insert(path.to_path_buf()) {
-            return true;
+            return Some(ClaimGuard {
+                context: self,
+                path: path.to_path_buf(),
+            });
         }
         while inflight.contains(path) {
             inflight = self
@@ -520,7 +670,7 @@ impl OrganizeContext {
                 .wait(inflight)
                 .unwrap_or_else(|e| e.into_inner());
         }
-        false
+        None
     }
 
     fn release(&self, path: &Path) {
@@ -624,7 +774,19 @@ pub fn organize_media_files_with_options(
                 return None;
             }
             let source = pair_path(&pair).to_path_buf();
-            let result = organize_one(pair, output_path, live_photo_dates, &context, options);
+            // A panic while handling one file must cost that file, not the run.
+            let result = crate::copy::catch_panic(|| {
+                organize_one(pair, output_path, live_photo_dates, &context, options)
+            })
+            .unwrap_or_else(|panic| Err(OrganizerError::FileCopy(panic)));
+            if matches!(result, Err(OrganizerError::Interrupted)) {
+                return None;
+            }
+            if let (Ok(outcome), Some(on_placed)) = (&result, options.on_placed)
+                && let Some(placed) = Placed::from_outcome(outcome)
+            {
+                on_placed(&placed);
+            }
             organize_pb.inc(1);
             Some((source, result))
         })
@@ -735,31 +897,52 @@ pub fn organize_one(
         }
     }
 
-    // Resume: if a previous run already put this exact content somewhere and
-    // that file is still there, there is nothing to do. Identity is the content
-    // hash, not the path: the source lives in a scratch directory whose name is
-    // different every run.
-    let mut source_hash: Option<[u8; 32]> = None;
+    // Resume: if a previous run already organized this source and the file it
+    // wrote is still there, there is nothing to copy. Identity is the hash the
+    // source had when it came out of the archive, so whatever the metadata
+    // phase wrote into the scratch copy since then does not matter. Entries
+    // from older releases have no source hash; those match on the content of
+    // the scratch file as it is now.
+    let source_hash = options
+        .source_hashes
+        .and_then(|hashes| hashes.get(&source))
+        .map(crate::dedup::hash_to_hex);
+    let mut content_hash: Option<[u8; 32]> = None;
     let mut resumed_destination: Option<PathBuf> = None;
+    // A destination an earlier run chose without a sidecar date. Whether it
+    // still stands depends on the date this run resolves, below.
+    let mut weakly_dated_destination: Option<PathBuf> = None;
     if let Some(manifest) = options.resume {
-        match hash_file_cached(&source, Some(context)) {
-            Ok(hash) => {
-                let hex = crate::dedup::hash_to_hex(&hash);
-                if let Some(destination) = manifest.resume_destination(output_path, &hex) {
-                    debug!(
-                        "Resuming: {} is already organized at {}",
-                        source.display(),
-                        destination.display()
-                    );
-                    resumed_destination = Some(destination);
-                }
-                source_hash = Some(hash);
+        if let Some(source_hash) = &source_hash {
+            match manifest.resume_by_source(output_path, source_hash) {
+                Some((destination, true)) => weakly_dated_destination = Some(destination),
+                Some((destination, false)) => resumed_destination = Some(destination),
+                None => {}
             }
-            Err(e) => debug!(
-                "Could not hash {} for the resume check: {}; processing it",
+        }
+        if resumed_destination.is_none()
+            && weakly_dated_destination.is_none()
+            && (source_hash.is_none() || manifest.has_entries_without_source_hash())
+        {
+            match hash_file_cached(&source, Some(context)) {
+                Ok(hash) => {
+                    let hex = crate::dedup::hash_to_hex(&hash);
+                    resumed_destination = manifest.resume_destination(output_path, &hex);
+                    content_hash = Some(hash);
+                }
+                Err(e) => debug!(
+                    "Could not hash {} for the resume check: {}; processing it",
+                    source.display(),
+                    e
+                ),
+            }
+        }
+        if let Some(destination) = &resumed_destination {
+            debug!(
+                "Resuming: {} is already organized at {}",
                 source.display(),
-                e
-            ),
+                destination.display()
+            );
         }
     }
 
@@ -767,22 +950,25 @@ pub fn organize_one(
     let json_path = pair.json_path().map(|p| p.to_path_buf());
 
     // Extract the date for the file
-    let (file_path, date) = extract_photo_date(pair, live_photo_dates)?;
+    let (file_path, date, date_source) = extract_photo_date_with_source(pair, live_photo_dates)?;
 
-    // Resume still resolves the date. Undated files remain actionable on later
-    // runs, so their report rows must not disappear merely because the manifest
-    // let us skip copying their bytes.
-    if let Some(destination) = resumed_destination {
-        return Ok(FileOutcome {
-            source: file_path,
-            destination,
-            date,
-            disposition: Disposition::Resumed,
-            hash: source_hash.map(|hash| crate::dedup::hash_to_hex(&hash)),
-            album_copies: Vec::new(),
-            sidecars: Vec::new(),
-            warnings: Vec::new(),
-        });
+    // An earlier run filed this file by its file time, or under unknown-date,
+    // because it had no sidecar then (for example, the archive part holding
+    // the sidecar was added later). With a metadata date now, the file belongs
+    // somewhere else: place it again and report the older copy. Without one,
+    // the earlier placement stands.
+    let mut superseded: Option<PathBuf> = None;
+    if let Some(destination) = weakly_dated_destination {
+        if date_source.is_from_metadata() {
+            info!(
+                "{} now has a metadata date; filing it again (the earlier copy stays at {})",
+                file_path.display(),
+                destination.display()
+            );
+            superseded = Some(destination);
+        } else {
+            resumed_destination = Some(destination);
+        }
     }
 
     let album = options
@@ -790,13 +976,93 @@ pub fn organize_one(
         .and_then(|root| crate::metadata::extract_album_name(&file_path, root))
         .and_then(|name| sanitize_album_name(&name));
 
-    let organized_dir = primary_output_dir(output_path, date, album.as_deref(), options.mode);
-
     let place_mode = if options.dry_run {
         PlaceMode::Plan
     } else {
         PlaceMode::Copy
     };
+
+    // Resume still resolves the date. Undated files remain actionable on later
+    // runs, so their report rows must not disappear merely because the manifest
+    // let us skip copying their bytes. It also still makes the sidecar and
+    // album copies, so adding `--copy-sidecars` or switching to `date-album`
+    // on a later run takes effect for files an earlier run placed.
+    if let Some(destination) = resumed_destination {
+        let mut outcome = FileOutcome {
+            source: file_path.clone(),
+            destination: destination.clone(),
+            date,
+            disposition: Disposition::Resumed,
+            hash: content_hash.map(|hash| crate::dedup::hash_to_hex(&hash)),
+            // Only worth recording when the manifest entry was found without it.
+            source_hash: content_hash.and(source_hash),
+            date_source,
+            superseded: None,
+            album_copies: Vec::new(),
+            sidecars: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        if options.copy_sidecars {
+            copy_sidecar_for(
+                &json_path,
+                &file_path,
+                &destination,
+                place_mode,
+                &mut outcome,
+            );
+        }
+
+        if options.mode == OrganizeMode::DateAlbum
+            && let Some(album) = &album
+        {
+            // Copy from the organized file, not the scratch file: the two can
+            // differ in embedded metadata, and the album copy must match the
+            // primary copy this library already holds.
+            let album_dir = output_path.join(album);
+            let placement = Placement {
+                context: Some(context),
+                dedup: true,
+                mode: place_mode,
+                known_hash: None,
+                hash_output: false,
+                link: false,
+            };
+            match place_album_copy(
+                &destination,
+                &file_path,
+                &album_dir,
+                date,
+                placement,
+                context,
+            ) {
+                Ok(Some(album_destination)) => {
+                    if options.copy_sidecars {
+                        copy_sidecar_for(
+                            &json_path,
+                            &file_path,
+                            &album_destination,
+                            place_mode,
+                            &mut outcome,
+                        );
+                    }
+                    outcome.album_copies.push(album_destination);
+                }
+                Ok(None) => {}
+                Err(OrganizerError::Interrupted) => return Err(OrganizerError::Interrupted),
+                Err(e) => outcome.warnings.push(format!(
+                    "could not place the album copy in {}: {}",
+                    album_dir.display(),
+                    e
+                )),
+            }
+        }
+
+        return Ok(outcome);
+    }
+
+    let organized_dir = primary_output_dir(output_path, date, album.as_deref(), options.mode);
+
     if place_mode == PlaceMode::Copy {
         context.ensure_dir(&organized_dir)?;
     }
@@ -805,22 +1071,26 @@ pub fn organize_one(
         context: Some(context),
         dedup: options.dedup,
         mode: place_mode,
-        known_hash: source_hash,
+        known_hash: content_hash,
         hash_output: options.record_manifest || options.resume.is_some(),
+        link: options.link_from_scratch,
     };
 
     // Copy the file to the organized location (atomically claiming its name,
     // skipping byte-identical duplicates).
-    let copy = place_file(&file_path, &organized_dir, placement)?;
+    let copy = place_file(&file_path, &file_path, &organized_dir, placement)?;
 
-    // Propagate the resolved date to the output copy's mtime. `fs::copy`'s mtime
-    // behaviour is platform dependent, and for formats we cannot write EXIF into
-    // the mtime is the only date carrier we have.
-    if place_mode == PlaceMode::Copy
-        && !copy.duplicate
-        && let PhotoDate::Known(d) = date
-    {
-        set_file_mtime(&copy.destination, &d);
+    // Propagate the resolved date to the output copy's mtime. For formats we
+    // cannot write EXIF into, the mtime is the only date carrier we have.
+    if place_mode == PlaceMode::Copy && !copy.duplicate {
+        if let PhotoDate::Known(d) = date {
+            set_file_mtime(&copy.destination, &d);
+        }
+        // Remember the new file's hash under its final mtime, so the next
+        // identical source is compared without reading this file back.
+        if let Some(hash) = copy.hash {
+            store_source_hash(&copy.destination, hash, context);
+        }
     }
 
     let mut outcome = FileOutcome {
@@ -833,9 +1103,14 @@ pub fn organize_one(
             (PlaceMode::Plan, false) => Disposition::Planned,
             (PlaceMode::Plan, true) => Disposition::PlannedDuplicate,
         },
-        hash: source_hash
+        hash: content_hash
             .or(copy.hash)
             .map(|h| crate::dedup::hash_to_hex(&h)),
+        source_hash,
+        date_source,
+        // Placing it again can land on the very same path (the file time and
+        // the sidecar agree on the month); nothing is superseded then.
+        superseded: superseded.filter(|older| *older != copy.destination),
         album_copies: Vec::new(),
         sidecars: Vec::new(),
         warnings: Vec::new(),
@@ -857,7 +1132,13 @@ pub fn organize_one(
         && let Some(album) = &album
     {
         let album_dir = output_path.join(album);
-        match place_album_copy(&file_path, &album_dir, date, placement, context) {
+        // Always a real copy: an album copy that shared one file with the
+        // dated copy would change whenever the other was edited.
+        let placement = Placement {
+            link: false,
+            ..placement
+        };
+        match place_album_copy(&file_path, &file_path, &album_dir, date, placement, context) {
             Ok(Some(destination)) => {
                 if options.copy_sidecars {
                     copy_sidecar_for(
@@ -871,6 +1152,7 @@ pub fn organize_one(
                 outcome.album_copies.push(destination);
             }
             Ok(None) => {}
+            Err(OrganizerError::Interrupted) => return Err(OrganizerError::Interrupted),
             // The photo itself is in place; a missing album copy is
             // worth reporting but must not fail the file (and must not stop
             // it being recorded in the manifest).
@@ -886,9 +1168,11 @@ pub fn organize_one(
 }
 
 /// Place the album-folder copy, returning where it went (or `None` when an
-/// identical copy was already there).
+/// identical copy was already there). The bytes come from `content_path`; the
+/// name comes from `name_path`.
 fn place_album_copy(
-    file_path: &Path,
+    content_path: &Path,
+    name_path: &Path,
     album_dir: &Path,
     date: PhotoDate,
     placement: Placement<'_>,
@@ -897,14 +1181,17 @@ fn place_album_copy(
     if placement.mode == PlaceMode::Copy {
         context.ensure_dir(album_dir)?;
     }
-    let copy = place_file(file_path, album_dir, placement)?;
+    let copy = place_file(content_path, name_path, album_dir, placement)?;
     if copy.duplicate {
         return Ok(None);
     }
-    if placement.mode == PlaceMode::Copy
-        && let PhotoDate::Known(d) = date
-    {
-        set_file_mtime(&copy.destination, &d);
+    if placement.mode == PlaceMode::Copy {
+        if let PhotoDate::Known(d) = date {
+            set_file_mtime(&copy.destination, &d);
+        }
+        if let Some(hash) = copy.hash {
+            store_source_hash(&copy.destination, hash, context);
+        }
     }
     Ok(Some(copy.destination))
 }
@@ -997,26 +1284,13 @@ fn copy_sidecar(
         return Ok(if target.exists() { None } else { Some(target) });
     }
 
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&target)
-    {
-        Ok(mut out) => {
-            let result = (|| -> io::Result<()> {
-                let mut reader = File::open(json_path)?;
-                io::copy(&mut reader, &mut out)?;
-                out.flush()
-            })();
-            drop(out);
-            if let Err(e) = result {
-                let _ = fs::remove_file(&target);
-                return Err(e);
-            }
-            Ok(Some(target))
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
-        Err(e) => Err(e),
+    if fs::symlink_metadata(&target).is_ok() {
+        return Ok(None);
+    }
+    match write_and_publish(json_path, &target, false) {
+        Ok(Published::Done(_)) => Ok(Some(target)),
+        Ok(Published::NameTaken) => Ok(None),
+        Err(e) => Err(e.into_io()),
     }
 }
 
@@ -1045,6 +1319,14 @@ pub fn extract_photo_date(
     pair: MediaMetadataPair,
     live_photo_dates: &LivePhotoDates,
 ) -> Result<(PathBuf, PhotoDate), OrganizerError> {
+    extract_photo_date_with_source(pair, live_photo_dates).map(|(path, date, _)| (path, date))
+}
+
+/// As [`extract_photo_date`], also reporting which source supplied the date.
+pub fn extract_photo_date_with_source(
+    pair: MediaMetadataPair,
+    live_photo_dates: &LivePhotoDates,
+) -> Result<(PathBuf, PhotoDate, DateSource), OrganizerError> {
     let path = pair_path(&pair).to_path_buf();
 
     // Check 1 (JSON sidecar timestamps)
@@ -1056,7 +1338,7 @@ pub fn extract_photo_date(
             .and_then(|t| t.timestamp.as_ref())
         {
             match parse_unix_timestamp(ts) {
-                Ok(date) => return Ok((path, PhotoDate::Known(date))),
+                Ok(date) => return Ok((path, PhotoDate::Known(date), DateSource::Sidecar)),
                 Err(e) => debug!(
                     "Failed to parse photoTakenTime for {}: {}. Trying creationTime.",
                     path.display(),
@@ -1072,7 +1354,7 @@ pub fn extract_photo_date(
             .and_then(|t| t.timestamp.as_ref())
         {
             match parse_unix_timestamp(ts) {
-                Ok(date) => return Ok((path, PhotoDate::Known(date))),
+                Ok(date) => return Ok((path, PhotoDate::Known(date), DateSource::Sidecar)),
                 Err(e) => debug!(
                     "Failed to parse creationTime for {}: {}. Trying file system date.",
                     path.display(),
@@ -1091,13 +1373,16 @@ pub fn extract_photo_date(
         if crate::metadata::LIVE_PHOTO_VIDEO_EXTENSIONS.contains(&ext_str.as_str())
             && let Some(&date) = live_photo_dates.get(&live_photo_key(&path))
         {
-            return Ok((path, PhotoDate::Known(date)));
+            return Ok((path, PhotoDate::Known(date), DateSource::LivePhoto));
         }
     }
 
     // Check 3: the filesystem mtime, but only when it can plausibly mean
     // something (archive extraction preserves entry mtimes).
-    Ok((path.clone(), meaningful_filesystem_date(&path).into()))
+    Ok(match meaningful_filesystem_date(&path) {
+        Some(date) => (path, PhotoDate::Known(date), DateSource::FileTime),
+        None => (path, PhotoDate::Unknown, DateSource::None),
+    })
 }
 
 /// The file's mtime, if it can plausibly be a capture date.
@@ -1244,6 +1529,8 @@ struct Placement<'a> {
     /// Hash the bytes as they are copied, so the run can be recorded in the
     /// manifest without a second pass over the file.
     hash_output: bool,
+    /// Try a hard link to the source before copying.
+    link: bool,
 }
 
 impl Default for Placement<'_> {
@@ -1254,28 +1541,8 @@ impl Default for Placement<'_> {
             mode: PlaceMode::Copy,
             known_hash: None,
             hash_output: false,
+            link: false,
         }
-    }
-}
-
-/// A writer that hashes everything passing through it.
-///
-/// Lets the copy produce the manifest's content hash for free, instead of
-/// reading every file a second time just to hash it.
-struct HashingWriter<W: Write> {
-    inner: W,
-    hasher: blake3::Hasher,
-}
-
-impl<W: Write> Write for HashingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let written = self.inner.write(buf)?;
-        self.hasher.update(&buf[..written]);
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
     }
 }
 
@@ -1296,6 +1563,7 @@ pub fn copy_file_with_context(
 ) -> Result<CopyOutcome, OrganizerError> {
     place_file(
         file_path,
+        file_path,
         dir_path,
         Placement {
             context,
@@ -1304,14 +1572,223 @@ pub fn copy_file_with_context(
     )
 }
 
+/// The outcome of [`write_and_publish`].
+enum Published {
+    /// The file is in place under its final name; carries the content hash
+    /// when one was asked for.
+    Done(Option<[u8; 32]>),
+    /// Another writer took the final name first. Nothing was left behind.
+    NameTaken,
+}
+
+/// Removes a partial file unless it was published.
+struct PartialFile {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Copy `source` into the directory of `target` under a hidden partial name,
+/// then publish it as `target` without ever replacing an existing file.
+///
+/// The final name therefore only ever holds a complete file: a crash, a kill
+/// or a full disk leaves at most a `.gphotos-partial-*` file, which the next
+/// run removes. Publishing uses a hard link, which fails if the name exists.
+/// On filesystems without hard links the name is claimed with an empty file
+/// that the partial is then renamed over.
+fn write_and_publish(
+    source: &Path,
+    target: &Path,
+    want_hash: bool,
+) -> Result<Published, crate::copy::CopyError> {
+    publish(source, target, want_hash, false)
+}
+
+/// As [`write_and_publish`]. With `link`, first try to publish `source` itself
+/// under the final name with a hard link, which moves no bytes; any failure
+/// other than a taken name (a different filesystem, or one without hard
+/// links) falls back to the copy.
+fn publish(
+    source: &Path,
+    target: &Path,
+    want_hash: bool,
+    link: bool,
+) -> Result<Published, crate::copy::CopyError> {
+    use crate::copy::CopyError;
+
+    if link {
+        match fs::hard_link(source, target) {
+            Ok(()) => {
+                let hash = if want_hash {
+                    Some(hash_file(source).map_err(CopyError::Read)?)
+                } else {
+                    None
+                };
+                return Ok(Published::Done(hash));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Ok(Published::NameTaken);
+            }
+            Err(e) => debug!(
+                "Could not link {} to {} ({}); copying instead",
+                source.display(),
+                target.display(),
+                e
+            ),
+        }
+    }
+
+    let dir = target.parent().unwrap_or(Path::new(""));
+    let partial_path = dir.join(format!(
+        "{}{}-{}",
+        PARTIAL_FILE_PREFIX,
+        std::process::id(),
+        PARTIAL_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+
+    let mut reader = File::open(source).map_err(CopyError::Read)?;
+    let mut dest = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial_path)
+        .map_err(CopyError::Write)?;
+    let mut partial = PartialFile {
+        path: partial_path,
+        keep: false,
+    };
+
+    let mut hasher = want_hash.then(blake3::Hasher::new);
+    crate::copy::copy_stream(&mut reader, &mut dest, hasher.as_mut())?;
+    drop(dest);
+    let hash = hasher.map(|hasher| *hasher.finalize().as_bytes());
+
+    match fs::hard_link(&partial.path, target) {
+        Ok(()) => Ok(Published::Done(hash)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Published::NameTaken),
+        Err(link_error) => {
+            debug!(
+                "Hard link to {} failed ({}); claiming the name and renaming instead",
+                target.display(),
+                link_error
+            );
+            match OpenOptions::new().write(true).create_new(true).open(target) {
+                Ok(placeholder) => {
+                    drop(placeholder);
+                    match fs::rename(&partial.path, target) {
+                        Ok(()) => {
+                            partial.keep = true;
+                            Ok(Published::Done(hash))
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(target);
+                            Err(CopyError::Write(e))
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Published::NameTaken),
+                Err(e) => Err(CopyError::Write(e)),
+            }
+        }
+    }
+}
+
+/// Delete partial files an earlier run left in the library when it was killed.
+///
+/// Call only while holding the output directory's lock: a partial file of a
+/// run that is still going must not be removed. Returns how many were deleted.
+pub fn remove_stale_partial_files(output_dir: &Path) -> usize {
+    let mut removed = 0;
+    let walker = walkdir::WalkDir::new(output_dir)
+        .into_iter()
+        .filter_entry(|entry| {
+            // Scratch trees are not part of the library and can be huge.
+            !(entry.file_type().is_dir()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(crate::archive::TEMP_DIR_PREFIX))
+        });
+    for entry in walker.flatten() {
+        if entry.file_type().is_file()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(PARTIAL_FILE_PREFIX)
+        {
+            match fs::remove_file(entry.path()) {
+                Ok(()) => {
+                    removed += 1;
+                    info!(
+                        "Removed an incomplete file left by an earlier run: {}",
+                        entry.path().display()
+                    );
+                }
+                Err(e) => warn!(
+                    "Could not remove the incomplete file {}: {}",
+                    entry.path().display(),
+                    e
+                ),
+            }
+        }
+    }
+    removed
+}
+
+/// The name a file takes in the library.
+///
+/// The archive's own name, except that a Windows device name (`CON.jpg`,
+/// `NUL.mp4`) gets a `_file` suffix on its stem: opened through an ordinary
+/// path on Windows, such a name reaches the device instead of a file.
+fn library_file_name(
+    name_path: &Path,
+) -> Result<(std::ffi::OsString, String, String), OrganizerError> {
+    let file_name = name_path
+        .file_name()
+        .ok_or_else(|| OrganizerError::FileCopy("Invalid file path".to_string()))?
+        .to_os_string();
+    let file_stem = name_path
+        .file_stem()
+        .ok_or_else(|| OrganizerError::FileCopy("Invalid file stem".to_string()))?
+        .to_string_lossy()
+        .to_string();
+    let file_extension = name_path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let lower = file_stem.to_lowercase();
+    let device = lower.split('.').next().unwrap_or(lower.as_str());
+    if RESERVED_DEVICE_NAMES.contains(&device.trim_end_matches(' ')) {
+        let file_stem = format!("{}_file", file_stem);
+        let file_name = if file_extension.is_empty() {
+            file_stem.clone()
+        } else {
+            format!("{}.{}", file_stem, file_extension)
+        };
+        return Ok((file_name.into(), file_stem, file_extension));
+    }
+
+    Ok((file_name, file_stem, file_extension))
+}
+
 /// Core placement routine.
 ///
-/// The destination name is claimed with `create_new(true)`, which is atomic, so
-/// two threads racing on `IMG_0001.jpg` cannot both win. On `AlreadyExists`
-/// the existing file is compared by size and then blake3 content hash: identical
-/// content means the file is already in the library (Takeout emits the same photo
-/// in "Photos from YYYY" *and* in every album) and is skipped; different content
-/// bumps the `_N` counter and retries.
+/// The bytes of `file_path` go into `dir_path` under the name of `name_path`
+/// (the two differ only when a resumed run copies an organized file into an
+/// album folder). The bytes are written under a hidden partial name and then
+/// published with [`write_and_publish`], so the final name never holds an
+/// incomplete file and two writers racing on `IMG_0001.jpg` cannot both win.
+/// When the name is taken, the existing file is compared by size and then
+/// blake3 content hash: identical content means the file is already in the
+/// library (Takeout emits the same photo in "Photos from YYYY" *and* in every
+/// album) and is skipped; different content bumps the `_N` counter and retries.
 ///
 /// With `dedup` off the content comparison is skipped entirely, so an existing
 /// file is never treated as the same photo. The `_N` loop still runs, so
@@ -1322,6 +1799,7 @@ pub fn copy_file_with_context(
 /// is what makes a dry run's duplicate count match what a real run would do.
 fn place_file(
     file_path: &Path,
+    name_path: &Path,
     dir_path: &Path,
     placement: Placement<'_>,
 ) -> Result<CopyOutcome, OrganizerError> {
@@ -1334,19 +1812,7 @@ fn place_file(
 
     let context = placement.context;
 
-    let file_name = file_path
-        .file_name()
-        .ok_or_else(|| OrganizerError::FileCopy("Invalid file path".to_string()))?
-        .to_os_string();
-    let file_stem = file_path
-        .file_stem()
-        .ok_or_else(|| OrganizerError::FileCopy("Invalid file stem".to_string()))?
-        .to_string_lossy()
-        .to_string();
-    let file_extension = file_path
-        .extension()
-        .map(|ext| ext.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let (file_name, file_stem, file_extension) = library_file_name(name_path)?;
 
     let source_len = fs::metadata(file_path)
         .map_err(|e| {
@@ -1377,123 +1843,85 @@ fn place_file(
         }
 
         // Coordinate with the other threads of this run: if one of them is
-        // already writing this exact name, wait for it to finish so we never
-        // compare against a half-written file.
-        if let Some(ctx) = context
-            && !ctx.claim(&candidate)
-        {
-            // The owner finished; the file on disk is now complete. Retry
-            // this same name, which will now take the AlreadyExists path.
-            continue;
-        }
+        // already writing this exact name, wait for it to finish, then look at
+        // the name again.
+        let claim = match context {
+            Some(ctx) => match ctx.claim(&candidate) {
+                Some(guard) => Some(guard),
+                None => continue,
+            },
+            None => None,
+        };
 
-        let opened = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate);
-
-        match opened {
-            Ok(mut dest) => {
-                // We exclusively own this name; stream the bytes through the
-                // handle we just created, hashing them on the way when the
-                // manifest needs the hash.
-                let want_hash = placement.hash_output && placement.known_hash.is_none();
-                let mut hash = placement.known_hash;
-                let copy_result = (|| -> io::Result<()> {
-                    let mut reader = File::open(file_path)?;
-                    if want_hash {
-                        let mut writer = HashingWriter {
-                            inner: &mut dest,
-                            hasher: blake3::Hasher::new(),
-                        };
-                        io::copy(&mut reader, &mut writer)?;
-                        writer.flush()?;
-                        hash = Some(*writer.hasher.finalize().as_bytes());
-                    } else {
-                        io::copy(&mut reader, &mut dest)?;
-                        dest.flush()?;
+        if fs::symlink_metadata(&candidate).is_err() {
+            let want_hash = placement.hash_output && placement.known_hash.is_none();
+            match publish(file_path, &candidate, want_hash, placement.link) {
+                Ok(Published::Done(computed)) => {
+                    let hash = placement.known_hash.or(computed);
+                    // The source is untouched by the copy, so its digest is
+                    // reusable for the rest of the run (e.g. the album copy).
+                    if let (Some(ctx), Some(hash)) = (context, hash) {
+                        store_source_hash(file_path, hash, ctx);
                     }
-                    Ok(())
-                })();
-                drop(dest);
-
-                if let Err(e) = copy_result {
-                    let _ = fs::remove_file(&candidate);
-                    if let Some(ctx) = context {
-                        ctx.release(&candidate);
-                    }
+                    drop(claim);
+                    return Ok(CopyOutcome {
+                        destination: candidate,
+                        duplicate: false,
+                        hash,
+                    });
+                }
+                // Another process published this name while we were copying.
+                // Fall through and compare against what it wrote.
+                Ok(Published::NameTaken) => {}
+                Err(crate::copy::CopyError::Interrupted) => {
+                    return Err(OrganizerError::Interrupted);
+                }
+                Err(e) => {
                     return Err(OrganizerError::FileCopy(format!(
                         "Failed to copy {} to {}: {}",
                         file_path.display(),
                         candidate.display(),
-                        e
+                        e.into_io()
                     )));
                 }
-
-                if let Some(ctx) = context {
-                    // The source is untouched by the copy, so its digest is
-                    // reusable for the rest of the run (e.g. the album copy).
-                    if let Some(hash) = hash {
-                        store_source_hash(file_path, hash, ctx);
-                    }
-                    ctx.release(&candidate);
-                }
-                return Ok(CopyOutcome {
-                    destination: candidate,
-                    duplicate: false,
-                    hash,
-                });
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if let Some(ctx) = context {
-                    ctx.release(&candidate);
-                }
-                // Somebody (this run, or a previous one) already put a file
-                // here. If it is the same file, we are done.
-                if placement.dedup {
-                    match files_are_identical(file_path, source_len, &candidate, context) {
-                        Ok(true) => {
-                            debug!(
-                                "Skipping {}: identical content already at {}",
-                                file_path.display(),
-                                candidate.display()
-                            );
-                            // `files_are_identical` just hashed the source, so
-                            // this is a cache hit rather than a second read.
-                            let hash = placement
-                                .known_hash
-                                .or_else(|| hash_file_cached(file_path, context).ok());
-                            return Ok(CopyOutcome {
-                                destination: candidate,
-                                duplicate: true,
-                                hash,
-                            });
-                        }
-                        Ok(false) => {}
-                        Err(err) => {
-                            debug!(
-                                "Could not compare {} with {}: {}; treating as distinct",
-                                file_path.display(),
-                                candidate.display(),
-                                err
-                            );
-                        }
-                    }
-                }
-
-                counter = bump_counter(counter, file_path, dir_path)?;
-            }
-            Err(e) => {
-                if let Some(ctx) = context {
-                    ctx.release(&candidate);
-                }
-                return Err(OrganizerError::FileCopy(format!(
-                    "Failed to create {}: {}",
-                    candidate.display(),
-                    e
-                )));
             }
         }
+        drop(claim);
+
+        // Somebody (this run, or a previous one) already put a file here. If
+        // it is the same file, we are done.
+        if placement.dedup {
+            match files_are_identical(file_path, source_len, &candidate, context) {
+                Ok(true) => {
+                    debug!(
+                        "Skipping {}: identical content already at {}",
+                        file_path.display(),
+                        candidate.display()
+                    );
+                    // `files_are_identical` just hashed the source, so this is
+                    // a cache hit rather than a second read.
+                    let hash = placement
+                        .known_hash
+                        .or_else(|| hash_file_cached(file_path, context).ok());
+                    return Ok(CopyOutcome {
+                        destination: candidate,
+                        duplicate: true,
+                        hash,
+                    });
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    debug!(
+                        "Could not compare {} with {}: {}; treating as distinct",
+                        file_path.display(),
+                        candidate.display(),
+                        err
+                    );
+                }
+            }
+        }
+
+        counter = bump_counter(counter, file_path, dir_path)?;
     }
 }
 
@@ -1655,7 +2083,8 @@ fn hash_file_cached(path: &Path, context: Option<&OrganizeContext>) -> Result<[u
 pub fn hash_file(path: &Path) -> Result<[u8; 32], io::Error> {
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
-    io::copy(&mut file, &mut hasher)?;
+    // `update_reader` reads in blocks sized for blake3's wide SIMD paths.
+    hasher.update_reader(&mut file)?;
     Ok(*hasher.finalize().as_bytes())
 }
 
@@ -1805,6 +2234,143 @@ mod tests {
         let c = temp_dir.path().join("c.bin");
         fs::write(&c, "different").unwrap();
         assert_ne!(hash_file(&a).unwrap(), hash_file(&c).unwrap());
+    }
+
+    #[test]
+    fn test_publish_never_replaces_and_leaves_no_partial() {
+        let temp_dir = TempDir::new().unwrap();
+        let source = temp_dir.path().join("source.bin");
+        fs::write(&source, "new bytes").unwrap();
+        let out = temp_dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let target = out.join("photo.jpg");
+
+        // A free name is published with the hash of what was written.
+        match write_and_publish(&source, &target, true).unwrap() {
+            Published::Done(Some(hash)) => assert_eq!(hash, hash_file(&source).unwrap()),
+            _ => panic!("expected a published file with a hash"),
+        }
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new bytes");
+
+        // A taken name is left exactly as it is.
+        fs::write(&target, "existing").unwrap();
+        assert!(matches!(
+            write_and_publish(&source, &target, false).unwrap(),
+            Published::NameTaken
+        ));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "existing");
+
+        // A source that cannot be read publishes nothing.
+        let other = out.join("other.jpg");
+        assert!(write_and_publish(&temp_dir.path().join("missing"), &other, false).is_err());
+        assert!(!other.exists());
+
+        let names: Vec<String> = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["photo.jpg".to_string()],
+            "no partial file may remain"
+        );
+    }
+
+    /// Linking is the default placement in the pipeline: the library file must
+    /// be the scratch file itself, and without the option it must be a
+    /// separate copy (the `--keep-temp` case).
+    #[cfg(unix)]
+    #[test]
+    fn test_link_from_scratch_shares_the_file_and_copy_does_not() {
+        use std::os::unix::fs::MetadataExt;
+
+        let src_dir = TempDir::new().unwrap();
+        let out_dir = TempDir::new().unwrap();
+        let linked_source = src_dir.path().join("linked.jpg");
+        let copied_source = src_dir.path().join("copied.jpg");
+        fs::write(&linked_source, "linked bytes").unwrap();
+        fs::write(&copied_source, "copied bytes").unwrap();
+
+        for (source, link) in [(&linked_source, true), (&copied_source, false)] {
+            let options = OrganizeOptions {
+                mode: OrganizeMode::Flat,
+                link_from_scratch: link,
+                record_manifest: true,
+                ..OrganizeOptions::default()
+            };
+            let summary = organize_media_files_with_options(
+                vec![MediaMetadataPair::WithoutMetadata(source.clone())],
+                out_dir.path(),
+                &HashMap::new(),
+                &options,
+            )
+            .unwrap();
+            assert_eq!(summary.organized, 1);
+            // The manifest hash is right on both paths.
+            assert_eq!(
+                summary.records[0].0,
+                crate::dedup::hash_to_hex(&hash_file(source).unwrap())
+            );
+        }
+
+        let linked = fs::metadata(out_dir.path().join("linked.jpg")).unwrap();
+        assert_eq!(linked.ino(), fs::metadata(&linked_source).unwrap().ino());
+        let copied = fs::metadata(out_dir.path().join("copied.jpg")).unwrap();
+        assert_ne!(copied.ino(), fs::metadata(&copied_source).unwrap().ino());
+        assert_eq!(copied.nlink(), 1);
+        assert_eq!(
+            fs::read_to_string(out_dir.path().join("copied.jpg")).unwrap(),
+            "copied bytes"
+        );
+    }
+
+    #[test]
+    fn test_stale_partials_are_removed_but_scratch_trees_are_skipped() {
+        let temp_dir = TempDir::new().unwrap();
+        let out = temp_dir.path();
+        fs::create_dir_all(out.join("2021/01")).unwrap();
+        let scratch = out
+            .join("temp")
+            .join(format!("{}abc", crate::archive::TEMP_DIR_PREFIX));
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(out.join("2021/01/.gphotos-partial-1-2"), "x").unwrap();
+        fs::write(out.join("2021/01/IMG.jpg"), "x").unwrap();
+        fs::write(scratch.join(".gphotos-partial-9-9"), "x").unwrap();
+
+        assert_eq!(remove_stale_partial_files(out), 1);
+        assert!(!out.join("2021/01/.gphotos-partial-1-2").exists());
+        assert!(out.join("2021/01/IMG.jpg").exists());
+        assert!(scratch.join(".gphotos-partial-9-9").exists());
+    }
+
+    #[test]
+    fn test_claim_is_released_when_the_owner_panics() {
+        let ctx = OrganizeContext::new();
+        let path = Path::new("/out/2021/01/IMG.jpg");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ctx.claim(path).unwrap();
+            panic!("worker died");
+        }));
+        assert!(result.is_err());
+        assert!(ctx.claim(path).is_some(), "the name must be free again");
+    }
+
+    #[test]
+    fn test_device_names_get_a_suffix_in_the_library() {
+        let (name, stem, ext) = library_file_name(Path::new("/s/CON.jpg")).unwrap();
+        assert_eq!(name, "CON_file.jpg");
+        assert_eq!((stem.as_str(), ext.as_str()), ("CON_file", "jpg"));
+        let (name, ..) = library_file_name(Path::new("/s/nul.tar.mp4")).unwrap();
+        assert_eq!(name, "nul.tar_file.mp4");
+        let (name, ..) = library_file_name(Path::new("/s/CONCERT.jpg")).unwrap();
+        assert_eq!(name, "CONCERT.jpg");
+    }
+
+    #[test]
+    fn test_album_named_like_the_scratch_parent_is_renamed() {
+        assert_eq!(sanitize_album_name("temp").as_deref(), Some("temp_album"));
+        assert_eq!(sanitize_album_name("Temp").as_deref(), Some("Temp_album"));
+        assert_eq!(sanitize_album_name("temple").as_deref(), Some("temple"));
     }
 
     #[test]

@@ -795,7 +795,11 @@ pub fn pair_media_with_metadata(
 ) -> Result<Vec<MediaMetadataPair>, Box<dyn std::error::Error>> {
     info!("Pairing {} media files with metadata", media_files.len());
 
-    let mut pairs = Vec::new();
+    // `None` marks a media file the first pass could not pair; the second
+    // pass fills every slot.
+    let mut pairs: Vec<Option<MediaMetadataPair>> = Vec::with_capacity(media_files.len());
+    let mut unpaired: Vec<(usize, PathBuf, NameKey)> = Vec::new();
+    let mut batch_roots: Vec<PathBuf> = Vec::new();
     let mut indexes: HashMap<PathBuf, SidecarIndex> = HashMap::new();
     let mut cache: HashMap<PathBuf, Option<PhotoMetadata>> = HashMap::new();
 
@@ -807,11 +811,18 @@ pub fn pair_media_with_metadata(
             .progress_chars("#>-"),
     );
 
+    // Pass 1: every media file against the sidecars in its own directory,
+    // which is always inside its own archive part.
     for media_file in media_files {
         let dir = media_file
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
+        if let Some(location) = ShardLocation::of(&dir)
+            && !batch_roots.contains(&location.batch_root)
+        {
+            batch_roots.push(location.batch_root);
+        }
         let index = indexes
             .entry(dir.clone())
             .or_insert_with(|| SidecarIndex::build(&dir));
@@ -842,36 +853,193 @@ pub fn pair_media_with_metadata(
             }
         }
 
-        match paired {
-            Some(pair) => pairs.push(pair),
-            None => {
-                debug!("No metadata file found for: {}", media_file.display());
-                stats.files_without_metadata += 1;
-                pairs.push(MediaMetadataPair::WithoutMetadata(media_file.clone()));
+        if paired.is_none() {
+            unpaired.push((pairs.len(), media_file, key));
+        }
+        pairs.push(paired);
+        pairing_pb.inc(1);
+    }
+
+    // Pass 2: Takeout can put a photo in one archive part and its sidecar in
+    // another. For media still unpaired, look in the same logical directory of
+    // the other parts. Only an exact name match counts, only a sidecar no
+    // media file of its own part claimed, and only when exactly one part
+    // offers one: parts can repeat a logical path, and a guess here would put
+    // one photo's date on another.
+    //
+    // Two unpaired media files in different parts can also want the same
+    // sidecar. Walk order must not pick the winner, so every candidate is
+    // collected first and a sidecar is handed out only when exactly one media
+    // file asks for it.
+    let mut shard_lists: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut wanted: Vec<Vec<(PathBuf, usize)>> = Vec::with_capacity(unpaired.len());
+    let mut claims: HashMap<(PathBuf, usize), usize> = HashMap::new();
+    for (_, media_file, key) in &unpaired {
+        let mut candidates: Vec<(PathBuf, usize)> = Vec::new();
+        if let Some(location) = media_file.parent().and_then(ShardLocation::of) {
+            let shards = shard_lists
+                .entry(location.batch_root.clone())
+                .or_insert_with(|| list_subdirectories(&location.batch_root));
+            for shard in shards.iter().filter(|s| **s != location.shard_root) {
+                let dir = shard.join(&location.logical);
+                if !indexes.contains_key(&dir) && !dir.is_dir() {
+                    continue;
+                }
+                let index = indexes
+                    .entry(dir.clone())
+                    .or_insert_with(|| SidecarIndex::build(&dir));
+                if let Some(idx) = index.exact(key)
+                    && !index.entries[idx].used
+                {
+                    candidates.push((dir, idx));
+                }
+            }
+        }
+        for candidate in &candidates {
+            *claims.entry(candidate.clone()).or_default() += 1;
+        }
+        wanted.push(candidates);
+    }
+
+    for ((slot, media_file, _), candidates) in unpaired.into_iter().zip(wanted) {
+        let mut paired = None;
+        match candidates.as_slice() {
+            [] => {}
+            [candidate] if claims.get(candidate) == Some(&1) => {
+                let (dir, idx) = candidate;
+                let index = indexes.get_mut(dir).expect("index was just built");
+                index.entries[*idx].used = true;
+                let path = index.entries[*idx].path.clone();
+                if let Some(metadata) = load_cached(&mut cache, &path) {
+                    debug!(
+                        "Paired {} with {} from another archive part",
+                        media_file.display(),
+                        path.display()
+                    );
+                    stats.metadata_json_files_found += 1;
+                    stats.cross_part_pairs += 1;
+                    paired = Some(MediaMetadataPair::WithMetadata(
+                        media_file.clone(),
+                        Box::new(metadata),
+                        Some(path),
+                    ));
+                }
+            }
+            _ => {
+                warn!(
+                    "{} has no sidecar in its own archive part, and the sidecars in other parts cannot be matched to it alone; leaving it unpaired",
+                    media_file.display()
+                );
+                stats.ambiguous_sidecar_media.push(media_file.clone());
             }
         }
 
-        pairing_pb.inc(1);
+        pairs[slot] = Some(paired.unwrap_or_else(|| {
+            debug!("No metadata file found for: {}", media_file.display());
+            stats.files_without_metadata += 1;
+            MediaMetadataPair::WithoutMetadata(media_file.clone())
+        }));
     }
 
     pairing_pb.finish_and_clear();
 
+    // Index the directories that hold sidecars but no media, so their sidecars
+    // are counted as orphans instead of going unseen.
+    for batch_root in &batch_roots {
+        for entry in WalkDir::new(batch_root).into_iter().flatten() {
+            if entry.file_type().is_dir() && !indexes.contains_key(entry.path()) {
+                let dir = entry.path().to_path_buf();
+                let index = SidecarIndex::build(&dir);
+                if !index.entries.is_empty() {
+                    indexes.insert(dir, index);
+                }
+            }
+        }
+    }
+
     // Any sidecar nobody claimed is an orphan worth reporting.
-    let orphans: Vec<&PathBuf> = indexes
+    let mut orphans: Vec<PathBuf> = indexes
         .values()
         .flat_map(|index| index.entries.iter())
         .filter(|entry| !entry.used)
-        .map(|entry| &entry.path)
+        .map(|entry| entry.path.clone())
         .collect();
+    orphans.sort();
     if !orphans.is_empty() {
-        warn!("{} JSON sidecars matched no media file", orphans.len());
-        for path in &orphans {
+        // The full list goes to the CSV report; a line per orphan here would
+        // bury more important warnings on a large export.
+        const SHOWN: usize = 5;
+        warn!(
+            "{} JSON sidecars matched no media file{}",
+            orphans.len(),
+            if orphans.len() > SHOWN {
+                format!("; showing the first {SHOWN}, see the report for all of them")
+            } else {
+                String::new()
+            }
+        );
+        for path in orphans.iter().take(SHOWN) {
             warn!("Orphan JSON sidecar: {}", path.display());
+        }
+        for path in orphans.iter().skip(SHOWN) {
+            debug!("Orphan JSON sidecar: {}", path.display());
         }
     }
     stats.orphan_sidecars += orphans.len();
+    stats.orphan_sidecar_files.extend(orphans);
 
-    Ok(pairs)
+    Ok(pairs.into_iter().flatten().collect())
+}
+
+/// Where a scratch path sits in the batched extraction layout
+/// `<batch>/<part>/<logical path>`.
+struct ShardLocation {
+    /// The `takeout-helper-archives-*` directory holding one tree per part.
+    batch_root: PathBuf,
+    /// The tree of the archive part this path belongs to.
+    shard_root: PathBuf,
+    /// The path below the part's tree: the path inside the archive.
+    logical: PathBuf,
+}
+
+impl ShardLocation {
+    /// `None` when `path` is not inside a batched extraction tree.
+    fn of(path: &Path) -> Option<Self> {
+        let mut root = PathBuf::new();
+        let mut components = path.components();
+        while let Some(component) = components.next() {
+            root.push(component.as_os_str());
+            if let Component::Normal(name) = component
+                && name
+                    .to_string_lossy()
+                    .starts_with(crate::archive::ARCHIVE_BATCH_DIR_PREFIX)
+            {
+                let shard = components.next()?;
+                let batch_root = root.clone();
+                root.push(shard.as_os_str());
+                return Some(ShardLocation {
+                    batch_root,
+                    shard_root: root,
+                    logical: components.as_path().to_path_buf(),
+                });
+            }
+        }
+        None
+    }
+}
+
+/// The directories directly inside `dir`.
+fn list_subdirectories(dir: &Path) -> Vec<PathBuf> {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = read_dir
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found
 }
 
 /// Resolve one media file against a directory's sidecar index.

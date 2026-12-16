@@ -29,10 +29,10 @@ is created inside it, and only that child is eligible for automatic cleanup.
 
 | Option | Meaning |
 | --- | --- |
-| `-j`, `--jobs <N>` | Worker threads; default one per logical CPU |
+| `-j`, `--jobs <N>` | Worker threads; default one per logical CPU. Try `2` for a hard drive or network share |
 | `--dry-run` | Plan without EXIF writes, output copies, manifest, or report |
 | `--organize <LAYOUT>` | `date`, `album`, `flat`, or `date-album`; default `date` |
-| `--force` | Ignore resume matches and reconsider every input file |
+| `--force` | Ignore resume matches and reconsider every input file. Not needed to add sidecar or album copies; a resumed run adds those |
 | `--no-dedup` | Keep byte-identical copies instead of collapsing them |
 | `--copy-sidecars` | Copy matched JSON next to organized media |
 | `--skip-derivatives` | Skip recognized generated-name suffixes; off by default |
@@ -50,9 +50,10 @@ is created inside it, and only that child is eligible for automatic cleanup.
 | `--max-archive-size <SIZE>` | `100G` | Maximum total uncompressed bytes for one archive |
 | `--max-files <N>` | `100000` | Maximum entries extracted from one archive |
 
-Sizes accept `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB`, or bare bytes.
-Whitespace and letter case are ignored. An invalid size aborts instead of
-silently falling back.
+Sizes accept `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB`, or bare bytes. The units
+are binary: `1G` is 1024^3 bytes. Whitespace and letter case are ignored. An
+invalid, zero, or negative size is a usage error (exit code `2`); the program
+does not fall back to a default. `--max-files` must be at least 1.
 
 ## Logging
 
@@ -82,13 +83,21 @@ When something needs attention, the tool writes:
 <output>/takeout-helper-report.csv
 ```
 
-Columns are `phase,source,destination,detail`. Spreadsheet-leading formula
-characters are neutralized and CSV quoting is applied.
+Columns are `phase,source,destination,detail`. The source of an extracted file
+reads `<archive file>:<path inside the archive>`. Spreadsheet-leading formula
+characters, including a leading tab or carriage return, are neutralized and CSV
+quoting is applied.
 
 | Phase | Meaning |
 | --- | --- |
 | `archive` | An archive failed to extract |
 | `archive-entries-skipped` | Unsafe or oversized archive entries were skipped |
+| `archive-entry-failed` | One entry was corrupt or had a name the filesystem rejects; counted as a failure |
+| `orphan-sidecar` | A JSON sidecar matched no media file |
+| `sidecar-ambiguous` | No single sidecar from another archive part matched this file alone; left unpaired |
+| `superseded-copy` | A later run found a sidecar date and filed the file again; the source column names the older copy, which stays on disk |
+| `exif-skipped-large` | An image over 512 MiB kept its contents and received a modification time only |
+| `date-from-file-time` | No sidecar date; filed by the file time stored in the archive |
 | `exif` | Metadata writing failed |
 | `organize` | A media file could not be placed |
 | `organize-warning` | Media succeeded but an album or sidecar copy did not |
@@ -103,7 +112,7 @@ characters are neutralized and CSV quoting is applied.
 | `0` | Completed without recorded failures |
 | `1` | Completed with one or more failures; inspect summary and CSV |
 | `2` | Command-line usage error reported by Clap |
-| `130` | Interrupted by Ctrl+C |
+| `130` | Interrupted by Ctrl+C, SIGTERM, or SIGHUP |
 
 Warnings such as a sidecar copy failure can still leave usable media in place.
 Treat a nonzero code as a reason to inspect, not as proof that nothing happened.

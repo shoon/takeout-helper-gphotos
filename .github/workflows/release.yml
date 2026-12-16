@@ -8,8 +8,9 @@ on:
   # in Cargo.toml. The tag is created only after every build succeeds.
   workflow_dispatch:
 
+# Least privilege: only the publish job creates tags and releases.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -177,6 +178,10 @@ jobs:
     needs: [verify, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     env:
       RELEASE_TAG: ${{ needs.verify.outputs.tag }}
 
@@ -193,6 +198,13 @@ jobs:
         run: |
           cd dist
           sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+
+      # Lets a user check that an archive came from this workflow:
+      # gh attestation verify <archive> --repo shoon/takeout-helper-gphotos
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS.txt
 
       - name: Create annotated tag for manual release
         if: github.event_name == 'workflow_dispatch'

@@ -6,7 +6,7 @@
 //! This module finds Google Takeout `.zip` / `.tgz` / `.tar.gz` shards and
 //! extracts them into a scratch directory. Entries are never trusted. Limits
 //! apply to bytes written rather than declared sizes. One bad entry does not
-//! abort an otherwise valid archive.
+//! abort an otherwise valid archive, and a partly written entry is deleted.
 
 use filetime::FileTime;
 use flate2::read::GzDecoder;
@@ -111,6 +111,13 @@ pub struct ExtractionSummary {
     pub skipped_unsafe: usize,
     /// Total bytes actually written to disk.
     pub bytes_written: u64,
+    /// Entries that could not be extracted: (entry name, reason). Each one is a
+    /// file missing from the library, so the run reports it as a failure.
+    pub failed_entries: Vec<(String, String)>,
+    /// blake3 hash of every extracted file, taken from the bytes as they were
+    /// written. The resume manifest uses it to recognise a source file on a
+    /// later run, whatever the metadata phase does to the scratch copy.
+    pub source_hashes: Vec<(PathBuf, [u8; 32])>,
 }
 
 /// The limits applied to one extraction.
@@ -392,6 +399,133 @@ impl Drop for SpaceReservation<'_> {
             pool.outstanding.fetch_sub(self.remaining, Ordering::SeqCst);
         }
     }
+}
+
+/// Free space the extractor keeps in reserve on the scratch volume.
+///
+/// Declared sizes are checked before extraction starts, but a tar stream
+/// declares nothing up front and several archives extract at once. Stopping
+/// short of a full disk keeps the rest of the system usable.
+const FREE_SPACE_FLOOR: u64 = 64 * 1024 * 1024;
+
+/// Stop the archive before an entry of `entry_size` bytes would eat into the
+/// free-space reserve.
+fn ensure_free_space(base: &Path, entry_size: u64) -> Result<(), ArchiveError> {
+    let Ok(available) = get_available_disk_space(base) else {
+        return Ok(());
+    };
+    if available < entry_size.saturating_add(FREE_SPACE_FLOOR) {
+        return Err(ArchiveError::LimitExceeded(format!(
+            "Scratch volume is nearly full: {} bytes available, next entry needs {} bytes",
+            available, entry_size
+        )));
+    }
+    Ok(())
+}
+
+/// Shared extraction progress: entries on the bar, bytes in its message.
+struct ExtractProgress<'a> {
+    bar: &'a ProgressBar,
+    bytes: &'a AtomicU64,
+}
+
+impl ExtractProgress<'_> {
+    fn entry(&self) {
+        self.bar.inc(1);
+    }
+
+    fn wrote(&self, bytes: u64) {
+        let total = self.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.bar
+            .set_message(indicatif::HumanBytes(total).to_string());
+    }
+}
+
+const EXTRACT_PROGRESS_TEMPLATE: &str =
+    "  {spinner:.green} {pos} entries, {msg} written, {elapsed} elapsed";
+
+/// What happened to one regular-file entry.
+enum EntryOutcome {
+    /// Written to `path`.
+    Written {
+        path: PathBuf,
+        bytes: u64,
+        hash: [u8; 32],
+    },
+    /// Larger than the per-file limit; nothing was kept.
+    Oversize,
+    /// This entry could not be extracted, but the archive can continue.
+    Failed(String),
+}
+
+/// A full disk ends the archive; any other per-entry error costs one entry and
+/// yields the reason to report for it.
+fn entry_failure_reason(error: io::Error) -> Result<String, ArchiveError> {
+    if error.kind() == io::ErrorKind::StorageFull {
+        Err(ArchiveError::Io(error))
+    } else {
+        Ok(error.to_string())
+    }
+}
+
+fn entry_error(error: io::Error) -> Result<EntryOutcome, ArchiveError> {
+    entry_failure_reason(error).map(EntryOutcome::Failed)
+}
+
+/// Write one entry's bytes to `outpath`.
+///
+/// A file that was not written completely is always removed, so a corrupt or
+/// interrupted entry can never be picked up by the later phases.
+/// `recoverable_read` says whether the archive can continue after a read
+/// error: a ZIP can (entries are addressed individually), a tar stream cannot.
+fn write_entry<R: Read>(
+    reader: &mut R,
+    outpath: &Path,
+    max_file_size: u64,
+    recoverable_read: bool,
+) -> Result<EntryOutcome, ArchiveError> {
+    if let Some(parent) = outpath.parent()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        return entry_error(e);
+    }
+
+    let (mut outfile, outpath) = match create_new_entry_file(outpath) {
+        Ok(created) => created,
+        Err(ArchiveError::Io(e)) => return entry_error(e),
+        Err(other) => return Ok(EntryOutcome::Failed(other.to_string())),
+    };
+
+    let mut hasher = blake3::Hasher::new();
+    let mut limited = reader.take(max_file_size.saturating_add(1));
+    let copied = crate::copy::copy_stream(&mut limited, &mut outfile, Some(&mut hasher));
+    drop(outfile);
+
+    let bytes = match copied {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = fs::remove_file(&outpath);
+            return match error {
+                crate::copy::CopyError::Interrupted => Err(ArchiveError::Interrupted),
+                crate::copy::CopyError::Write(e) => Err(ArchiveError::Io(e)),
+                crate::copy::CopyError::Read(e) if recoverable_read => {
+                    Ok(EntryOutcome::Failed(format!("corrupt entry: {e}")))
+                }
+                crate::copy::CopyError::Read(e) => Err(ArchiveError::InvalidArchive(e.to_string())),
+            };
+        }
+    };
+
+    if bytes > max_file_size {
+        let _ = fs::remove_file(&outpath);
+        return Ok(EntryOutcome::Oversize);
+    }
+
+    Ok(EntryOutcome::Written {
+        path: outpath,
+        bytes,
+        hash: *hasher.finalize().as_bytes(),
+    })
 }
 
 /// Bail out of an extraction loop if the user pressed Ctrl+C.
@@ -678,7 +812,18 @@ pub fn find_archive_files(
     };
 
     for entry in walker {
-        let entry = entry?;
+        // One unreadable subdirectory must not hide the archives that were
+        // found: skip it and keep going.
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                warn!(
+                    "Skipping an unreadable path while searching for archives: {}",
+                    e
+                );
+                continue;
+            }
+        };
         let path = entry.path();
 
         if path.is_file() && classify_archive(path).is_some() {
@@ -711,11 +856,10 @@ pub fn find_archive_files(
 /// Build a progress bar used for a standalone (non-batched) extraction.
 fn standalone_progress_bar(_label: &str) -> ProgressBar {
     let pb = crate::progress::add(ProgressBar::new_spinner());
-    if let Ok(style) =
-        ProgressStyle::default_spinner().template("  {spinner:.green} {pos} entries processed")
-    {
+    if let Ok(style) = ProgressStyle::default_spinner().template(EXTRACT_PROGRESS_TEMPLATE) {
         pb.set_style(style);
     }
+    pb.set_message("0 B");
     pb
 }
 
@@ -733,11 +877,15 @@ pub fn extract_single_archive(
     max_files: Option<u64>,
 ) -> Result<ExtractionSummary, ArchiveError> {
     let pb = standalone_progress_bar(&zip_path.file_name().unwrap_or_default().to_string_lossy());
+    let bytes = AtomicU64::new(0);
     let result = extract_zip_inner(
         zip_path,
         extract_dir,
         Limits::new(max_file_size, max_archive_size, max_files),
-        &pb,
+        &ExtractProgress {
+            bar: &pb,
+            bytes: &bytes,
+        },
         None,
     );
     pb.finish_and_clear();
@@ -748,7 +896,7 @@ fn extract_zip_inner(
     zip_path: &Path,
     extract_dir: &Path,
     limits: Limits,
-    pb: &ProgressBar,
+    progress: &ExtractProgress<'_>,
     space_pool: Option<&SpacePool>,
 ) -> Result<ExtractionSummary, ArchiveError> {
     debug!("Extracting archive: {}", zip_path.display());
@@ -809,7 +957,7 @@ fn extract_zip_inner(
 
         let mut entry = archive.by_index(i)?;
         summary.entries_seen += 1;
-        pb.inc(1);
+        progress.entry();
 
         let name = match entry.name() {
             Ok(name) => name.into_owned(),
@@ -841,8 +989,19 @@ fn extract_zip_inner(
         };
 
         if entry.is_dir() || name.ends_with('/') || name.ends_with('\\') {
-            fs::create_dir_all(&outpath)?;
-            summary.dirs_created += 1;
+            match fs::create_dir_all(&outpath) {
+                Ok(()) => summary.dirs_created += 1,
+                Err(e) => {
+                    let reason = entry_failure_reason(e)?;
+                    warn!(
+                        "Could not create directory {} from {}: {}",
+                        name,
+                        zip_path.display(),
+                        reason
+                    );
+                    summary.failed_entries.push((name, reason));
+                }
+            }
             continue;
         }
 
@@ -859,48 +1018,58 @@ fn extract_zip_inner(
             continue;
         }
 
+        ensure_free_space(&base, entry.size())?;
+
         let mtime = entry
             .last_modified()
             .as_ref()
             .and_then(zip_datetime_to_filetime);
 
-        if let Some(parent) = outpath.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
         // Enforce the per-file limit against bytes actually written, not the
         // attacker-declared size in the header.
-        let (outpath, written) = {
-            let (mut outfile, outpath) = create_new_entry_file(&outpath)?;
-            let mut limited = (&mut entry).take(max_file_size.saturating_add(1));
-            let written = io::copy(&mut limited, &mut outfile)?;
-            (outpath, written)
-        };
-        reservation.consume(written);
+        match write_entry(&mut entry, &outpath, max_file_size, true)? {
+            EntryOutcome::Written { path, bytes, hash } => {
+                reservation.consume(bytes);
+                progress.wrote(bytes);
+                summary.bytes_written = summary.bytes_written.saturating_add(bytes);
+                summary.files_extracted += 1;
 
-        if written > max_file_size {
-            warn!(
-                "Skipping entry {} in {}: actual size exceeds {} bytes",
-                name,
-                zip_path.display(),
-                max_file_size
-            );
-            let _ = fs::remove_file(&outpath);
-            summary.skipped_oversize += 1;
-            continue;
+                if summary.bytes_written > max_archive_size {
+                    return Err(ArchiveError::LimitExceeded(format!(
+                        "Archive expanded past the total size limit ({} > {} bytes)",
+                        summary.bytes_written, max_archive_size
+                    )));
+                }
+
+                apply_mtime(&path, mtime);
+                // Recorded under the caller's spelling of the directory, not
+                // the canonical one, so it matches the paths a later walk of
+                // the scratch tree yields.
+                let recorded = match path.strip_prefix(&base) {
+                    Ok(relative) => extract_dir.join(relative),
+                    Err(_) => path,
+                };
+                summary.source_hashes.push((recorded, hash));
+            }
+            EntryOutcome::Oversize => {
+                warn!(
+                    "Skipping entry {} in {}: actual size exceeds {} bytes",
+                    name,
+                    zip_path.display(),
+                    max_file_size
+                );
+                summary.skipped_oversize += 1;
+            }
+            EntryOutcome::Failed(reason) => {
+                warn!(
+                    "Could not extract entry {} from {}: {}",
+                    name,
+                    zip_path.display(),
+                    reason
+                );
+                summary.failed_entries.push((name, reason));
+            }
         }
-
-        summary.bytes_written = summary.bytes_written.saturating_add(written);
-        summary.files_extracted += 1;
-
-        if summary.bytes_written > max_archive_size {
-            return Err(ArchiveError::LimitExceeded(format!(
-                "Archive expanded past the total size limit ({} > {} bytes)",
-                summary.bytes_written, max_archive_size
-            )));
-        }
-
-        apply_mtime(&outpath, mtime);
     }
 
     Ok(summary)
@@ -918,11 +1087,15 @@ pub fn extract_single_tgz_archive(
     max_files: Option<u64>,
 ) -> Result<ExtractionSummary, ArchiveError> {
     let pb = standalone_progress_bar(&tgz_path.file_name().unwrap_or_default().to_string_lossy());
+    let bytes = AtomicU64::new(0);
     let result = extract_tgz_inner(
         tgz_path,
         extract_dir,
         Limits::new(max_file_size, max_archive_size, max_files),
-        &pb,
+        &ExtractProgress {
+            bar: &pb,
+            bytes: &bytes,
+        },
         None,
     );
     pb.finish_and_clear();
@@ -933,7 +1106,7 @@ fn extract_tgz_inner(
     tgz_path: &Path,
     extract_dir: &Path,
     limits: Limits,
-    pb: &ProgressBar,
+    progress: &ExtractProgress<'_>,
     space_pool: Option<&SpacePool>,
 ) -> Result<ExtractionSummary, ArchiveError> {
     debug!("Extracting TGZ archive: {}", tgz_path.display());
@@ -961,7 +1134,7 @@ fn extract_tgz_inner(
 
         let mut entry = entry_result.map_err(|e| ArchiveError::InvalidArchive(e.to_string()))?;
         summary.entries_seen += 1;
-        pb.inc(1);
+        progress.entry();
 
         if summary.entries_seen as u64 > max_files {
             return Err(ArchiveError::LimitExceeded(format!(
@@ -992,8 +1165,19 @@ fn extract_tgz_inner(
         };
 
         if entry.header().entry_type().is_dir() {
-            fs::create_dir_all(&outpath)?;
-            summary.dirs_created += 1;
+            match fs::create_dir_all(&outpath) {
+                Ok(()) => summary.dirs_created += 1,
+                Err(e) => {
+                    let reason = entry_failure_reason(e)?;
+                    warn!(
+                        "Could not create directory {} from {}: {}",
+                        name,
+                        tgz_path.display(),
+                        reason
+                    );
+                    summary.failed_entries.push((name, reason));
+                }
+            }
             continue;
         }
 
@@ -1018,47 +1202,59 @@ fn extract_tgz_inner(
             continue;
         }
 
+        ensure_free_space(&base, entry.size())?;
+
         let mtime = entry
             .header()
             .mtime()
             .ok()
             .map(|secs| FileTime::from_unix_time(secs as i64, 0));
 
-        if let Some(parent) = outpath.parent() {
-            fs::create_dir_all(parent)?;
+        // A tar stream cannot resynchronise after a read error, so that still
+        // ends the archive. Errors creating the output file cost one entry.
+        match write_entry(&mut entry, &outpath, max_file_size, false)? {
+            EntryOutcome::Written { path, bytes, hash } => {
+                reservation.consume(bytes);
+                progress.wrote(bytes);
+                summary.bytes_written = summary.bytes_written.saturating_add(bytes);
+                summary.files_extracted += 1;
+
+                if summary.bytes_written > max_archive_size {
+                    return Err(ArchiveError::LimitExceeded(format!(
+                        "Archive expanded past the total size limit ({} > {} bytes)",
+                        summary.bytes_written, max_archive_size
+                    )));
+                }
+
+                apply_mtime(&path, mtime);
+                // Recorded under the caller's spelling of the directory, not
+                // the canonical one, so it matches the paths a later walk of
+                // the scratch tree yields.
+                let recorded = match path.strip_prefix(&base) {
+                    Ok(relative) => extract_dir.join(relative),
+                    Err(_) => path,
+                };
+                summary.source_hashes.push((recorded, hash));
+            }
+            EntryOutcome::Oversize => {
+                warn!(
+                    "Skipping entry {} in {}: actual size exceeds {} bytes",
+                    name,
+                    tgz_path.display(),
+                    max_file_size
+                );
+                summary.skipped_oversize += 1;
+            }
+            EntryOutcome::Failed(reason) => {
+                warn!(
+                    "Could not extract entry {} from {}: {}",
+                    name,
+                    tgz_path.display(),
+                    reason
+                );
+                summary.failed_entries.push((name, reason));
+            }
         }
-
-        let (outpath, written) = {
-            let (mut outfile, outpath) = create_new_entry_file(&outpath)?;
-            let mut limited = (&mut entry).take(max_file_size.saturating_add(1));
-            let written = io::copy(&mut limited, &mut outfile)?;
-            (outpath, written)
-        };
-        reservation.consume(written);
-
-        if written > max_file_size {
-            warn!(
-                "Skipping entry {} in {}: actual size exceeds {} bytes",
-                name,
-                tgz_path.display(),
-                max_file_size
-            );
-            let _ = fs::remove_file(&outpath);
-            summary.skipped_oversize += 1;
-            continue;
-        }
-
-        summary.bytes_written = summary.bytes_written.saturating_add(written);
-        summary.files_extracted += 1;
-
-        if summary.bytes_written > max_archive_size {
-            return Err(ArchiveError::LimitExceeded(format!(
-                "Archive expanded past the total size limit ({} > {} bytes)",
-                summary.bytes_written, max_archive_size
-            )));
-        }
-
-        apply_mtime(&outpath, mtime);
     }
 
     Ok(summary)
@@ -1142,12 +1338,16 @@ pub fn extract_archives(
     // spinner therefore reports aggregate activity across every parallel
     // archive without creating a resize-sensitive row for each shard.
     let extraction_pb = crate::progress::add(ProgressBar::new_spinner());
-    if let Ok(style) =
-        ProgressStyle::default_spinner().template("  {spinner:.green} {pos} entries processed")
-    {
+    if let Ok(style) = ProgressStyle::default_spinner().template(EXTRACT_PROGRESS_TEMPLATE) {
         extraction_pb.set_style(style);
     }
+    extraction_pb.set_message("0 B");
     extraction_pb.enable_steady_tick(std::time::Duration::from_millis(100));
+    let extracted_bytes = AtomicU64::new(0);
+    let progress = ExtractProgress {
+        bar: &extraction_pb,
+        bytes: &extracted_bytes,
+    };
 
     let results: Vec<(PathBuf, Result<ExtractionSummary, ArchiveError>)> = archive_files
         .into_par_iter()
@@ -1161,14 +1361,14 @@ pub fn extract_archives(
                         &archive_file,
                         &shard_dir,
                         limits,
-                        &extraction_pb,
+                        &progress,
                         Some(&space_pool),
                     ),
                     Some(ArchiveKind::Tgz) => extract_tgz_inner(
                         &archive_file,
                         &shard_dir,
                         limits,
-                        &extraction_pb,
+                        &progress,
                         Some(&space_pool),
                     ),
                     None => Err(ArchiveError::Other(format!(

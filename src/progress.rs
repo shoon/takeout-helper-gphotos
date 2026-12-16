@@ -45,12 +45,14 @@ pub fn add(bar: ProgressBar) -> ProgressBar {
 
 /// Print a status line without corrupting active progress bars.
 pub fn println(message: impl AsRef<str>) {
-    multi_progress().suspend(|| std::println!("{}", message.as_ref()));
+    let message = crate::copy::sanitize_for_terminal(message.as_ref());
+    multi_progress().suspend(|| std::println!("{}", message));
 }
 
 /// Print an error or warning line without corrupting active progress bars.
 pub fn eprintln(message: impl AsRef<str>) {
-    multi_progress().suspend(|| std::eprintln!("{}", message.as_ref()));
+    let message = crate::copy::sanitize_for_terminal(message.as_ref());
+    multi_progress().suspend(|| std::eprintln!("{}", message));
 }
 
 /// A logger adapter that coordinates normal log output with progress drawing.
@@ -70,9 +72,25 @@ impl<L: Log> Log for ProgressLogger<L> {
     }
 
     fn log(&self, record: &Record<'_>) {
-        if self.inner.enabled(record.metadata()) {
-            multi_progress().suspend(|| self.inner.log(record));
+        if !self.inner.enabled(record.metadata()) {
+            return;
         }
+        // Log messages carry archive entry names. Replace control characters
+        // so a crafted name cannot send escape sequences to the terminal.
+        let message = record.args().to_string();
+        let message = crate::copy::sanitize_for_terminal(&message);
+        multi_progress().suspend(|| {
+            self.inner.log(
+                &Record::builder()
+                    .args(format_args!("{}", message))
+                    .level(record.level())
+                    .target(record.target())
+                    .module_path(record.module_path())
+                    .file(record.file())
+                    .line(record.line())
+                    .build(),
+            )
+        });
     }
 
     fn flush(&self) {

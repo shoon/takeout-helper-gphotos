@@ -85,13 +85,31 @@ archive and inspect an affected output sample.
 With `--verify`, the program must read and hash every primary media output after
 organization. On a large library or a slower disk, verification can take
 several minutes. Current builds show verification as a named stage with a
-per-file counter and estimated time. Wait for the final summary unless the
+per-file counter. Wait for the final summary unless the
 counter has stopped changing and the disk is no longer active.
 
 An orphan-sidecar warning means a Google JSON companion file had no matching
-recognized media file in the downloaded export. The warning lists the path so
-you can determine whether an archive part is missing or the media filename uses
-an unfamiliar Takeout naming pattern.
+recognized media file in the downloaded export. The program looks for the media
+file in the same folder of every archive part, not only the part that holds the
+JSON. The program logs the count and the first five paths, and writes every
+orphan to the CSV report under `orphan-sidecar`, so you can determine whether
+an archive part is missing or the media filename uses an unfamiliar Takeout
+naming pattern.
+
+A `sidecar-ambiguous` row means a media file had no sidecar in its own archive
+part and the program could not match one from another part to it alone: either
+two or more other parts each held a sidecar with its name, or media files in
+two parts wanted the same sidecar. The program leaves such a file unpaired
+instead of guessing which date belongs to it.
+
+## A photo appears twice after I added a missing archive part
+
+If a first run had no sidecar for a photo, the program filed the photo by its
+file time or under `unknown-date/`. When a later run finds the sidecar, for
+example in an archive part you added, the program files the photo again under
+its real date. It does not delete the older copy, because it never deletes
+library files. The CSV report names both paths in a `superseded-copy` row;
+delete the older copy yourself.
 
 ## Video date was not embedded
 
@@ -131,17 +149,35 @@ globally.
 
 ## The process was interrupted
 
-Exit code 130 is expected after Ctrl+C. Repeat the same command and output path;
-the manifest skips completed content. If `--keep-temp` was used, remove the
-retained scratch tree after diagnostics because it contains extracted personal
-data.
+Exit code 130 is expected after Ctrl+C, SIGTERM, or SIGHUP. Repeat the same
+command and output path; the manifest skips completed content. If `--keep-temp`
+was used, remove the retained scratch tree after diagnostics because it contains
+extracted personal data.
+
+If the operating system killed the process outright (a forced kill, a power
+loss, or an out-of-memory kill), repeat the same command too. The program saves
+the manifest once a minute during organization. For files it placed after the
+last save, the next run finds them in the library, compares their content, and
+counts them as duplicates without copying them again. At startup it deletes any `.gphotos-partial-*` file that the killed run
+left in the library; these are incomplete copies that never received a final
+name. It also prints a warning for each `gphotos-takeout-*` scratch directory
+that the killed run left in the scratch parent. Delete those directories
+yourself to free their disk space.
+
+## "Another run is already using the output directory"
+
+The program locks `<output>/.gphotos.lock` for the length of a run so that two
+runs cannot write one library at the same time. Wait for the other run to
+finish. The operating system releases the lock when a process exits, so a
+crashed run cannot leave the output locked.
 
 ## A report path points into a deleted temp directory
 
-Current releases translate known failure paths to final destinations when
-possible. Some failures occur before a destination exists, so the source column
-may describe an ephemeral scratch path. The detail column and phase identify
-the operation that failed.
+Current releases write the source column as
+`<archive file>:<path inside the archive>`, which stays meaningful after the
+program deletes the scratch directory. Reports from earlier releases can contain
+scratch paths. The detail column and phase identify the operation that
+failed.
 
 ## Getting help without sharing private data
 

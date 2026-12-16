@@ -29,6 +29,9 @@ pub struct ProcessingStats {
     pub archives_failed: usize,
     /// Archive entries skipped during extraction (oversize + unsafe path).
     pub entries_skipped: usize,
+    /// Archive entries that could not be extracted (corrupt data, or a name
+    /// the filesystem rejects). Each is a file missing from the library.
+    pub entries_failed: usize,
 
     // --- Discovery / pairing phase ---
     /// Media files found in the extracted tree.
@@ -41,6 +44,13 @@ pub struct ProcessingStats {
     pub files_without_metadata: usize,
     /// JSON sidecars that matched no media file.
     pub orphan_sidecars: usize,
+    /// The orphan sidecars themselves, for the report.
+    pub orphan_sidecar_files: Vec<PathBuf>,
+    /// Media paired with a sidecar that sits in a different archive part.
+    pub cross_part_pairs: usize,
+    /// Media left unpaired because several other archive parts each hold a
+    /// sidecar with its name.
+    pub ambiguous_sidecar_media: Vec<PathBuf>,
 
     // --- EXIF phase ---
     /// Files that received embedded EXIF metadata.
@@ -55,6 +65,8 @@ pub struct ProcessingStats {
     pub exif_mtime_only: usize,
     /// Files whose metadata write failed.
     pub exif_failures: usize,
+    /// Images too large for the EXIF writer; counted in `exif_mtime_only`.
+    pub exif_too_large: usize,
 
     // --- Organization phase ---
     /// Files copied into the output tree.
@@ -63,6 +75,11 @@ pub struct ProcessingStats {
     pub duplicates_skipped: usize,
     /// Placed files whose capture date could not be resolved.
     pub unknown_date: usize,
+    /// Placed files dated from their file modification time alone.
+    pub file_time_dated: usize,
+    /// Files filed again because a sidecar date turned up after an earlier
+    /// run placed them without one. The older copies are still on disk.
+    pub superseded_copies: usize,
     /// Files that could not be organized.
     pub organize_failures: usize,
     /// Files skipped because the resume manifest already records them.
@@ -95,6 +112,8 @@ pub struct ProcessingStats {
     pub report_path: Option<PathBuf>,
     /// Path of the resume manifest, when one was written.
     pub manifest_path: Option<PathBuf>,
+    /// Incomplete files from a killed earlier run that this run removed.
+    pub stale_partials_removed: usize,
     /// Whether the run stopped early because of Ctrl+C.
     pub interrupted: bool,
     /// Whether this was a `--dry-run`: nothing outside the scratch directory
@@ -115,7 +134,11 @@ impl ProcessingStats {
 
     /// Total number of failures across every phase.
     pub fn total_failures(&self) -> usize {
-        self.archives_failed + self.exif_failures + self.organize_failures + self.verify_failures()
+        self.archives_failed
+            + self.entries_failed
+            + self.exif_failures
+            + self.organize_failures
+            + self.verify_failures()
     }
 
     /// True when the run produced at least one hard failure.
@@ -234,6 +257,12 @@ pub fn generate_summary(stats: &ProcessingStats) {
         "  entries skipped           : {}  (oversize or unsafe path)",
         stats.entries_skipped
     );
+    if stats.entries_failed > 0 {
+        println!(
+            "  entries FAILED            : {}  (corrupt, or a name this filesystem rejects)",
+            stats.entries_failed
+        );
+    }
 
     println!("\nDiscovery");
     println!("  media files found         : {}", stats.media_files_found);
@@ -249,6 +278,18 @@ pub fn generate_summary(stats: &ProcessingStats) {
         "  media without metadata    : {}",
         stats.files_without_metadata
     );
+    if stats.cross_part_pairs > 0 {
+        println!(
+            "  paired across parts       : {}  (sidecar in a different archive part)",
+            stats.cross_part_pairs
+        );
+    }
+    if !stats.ambiguous_sidecar_media.is_empty() {
+        println!(
+            "  ambiguous across parts    : {}  (left unpaired; see the report)",
+            stats.ambiguous_sidecar_media.len()
+        );
+    }
     println!("  orphan JSON sidecars      : {}", stats.orphan_sidecars);
 
     println!("\nMetadata writing");
@@ -270,6 +311,12 @@ pub fn generate_summary(stats: &ProcessingStats) {
             "  modification time only    : {}  (formats whose container we cannot write)",
             stats.exif_mtime_only
         );
+        if stats.exif_too_large > 0 {
+            println!(
+                "  too large to rewrite      : {}  (modification time only; see the report)",
+                stats.exif_too_large
+            );
+        }
         println!("  FAILED                    : {}", stats.exif_failures);
     }
 
@@ -321,6 +368,18 @@ pub fn generate_summary(stats: &ProcessingStats) {
         "  without trustworthy date : {}  (subset of the files above)",
         stats.unknown_date
     );
+    if stats.superseded_copies > 0 {
+        println!(
+            "  filed again with new date : {}  (older copies remain; see the report)",
+            stats.superseded_copies
+        );
+    }
+    if stats.file_time_dated > 0 {
+        println!(
+            "  dated by file time only   : {}  (no sidecar date; see the report)",
+            stats.file_time_dated
+        );
+    }
     println!("  FAILED                    : {}", stats.organize_failures);
 
     if stats.verify_ran {
@@ -338,6 +397,12 @@ pub fn generate_summary(stats: &ProcessingStats) {
     if let Some(path) = &stats.manifest_path {
         println!("  resume manifest           : {}", path.display());
     }
+    if stats.stale_partials_removed > 0 {
+        println!(
+            "  incomplete files removed  : {}  (left by an earlier run that was killed)",
+            stats.stale_partials_removed
+        );
+    }
     for line in undated_output_lines(stats) {
         println!("{}", line);
     }
@@ -350,16 +415,17 @@ pub fn generate_summary(stats: &ProcessingStats) {
     if stats.has_failures() {
         println!("\n{}", "!".repeat(64));
         println!(
-            "{} FAILURE(S): {} archive(s), {} metadata write(s), {} file(s) not organized, \
-             {} file(s) failed verification.",
+            "{} FAILURE(S): {} archive(s), {} archive entr(ies), {} metadata write(s), \
+             {} file(s) not organized, {} file(s) failed verification.",
             stats.total_failures(),
             stats.archives_failed,
+            stats.entries_failed,
             stats.exif_failures,
             stats.organize_failures,
             stats.verify_failures()
         );
-        if stats.archives_failed > 0 {
-            println!("Do NOT delete your original archives: some of them did not extract.");
+        if stats.archives_failed > 0 || stats.entries_failed > 0 {
+            println!("Do NOT delete your original archives: some of them did not extract fully.");
         }
         if stats.verify_failures() > 0 {
             println!(

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use crate::archive::ArchiveError;
 use crate::exif::escape_csv_field;
 use crate::manifest::Manifest;
-use crate::metadata::{LIVE_PHOTO_STILL_EXTENSIONS, MEDIA_EXTENSIONS, MediaMetadataPair};
+use crate::metadata::{LIVE_PHOTO_STILL_EXTENSIONS, MediaMetadataPair};
 use crate::organizer::{LivePhotoDates, OrganizeMode, live_photo_key};
 use crate::stats::ProcessingStats;
 use crate::{archive, exif, manifest, metadata, organizer, stats, verify};
@@ -29,6 +29,117 @@ pub const REPORT_FILE_NAME: &str = "takeout-helper-report.csv";
 const OVERALL_PROGRESS_TEMPLATE: &str = "{spinner:.green} {msg}";
 const VERIFY_PROGRESS_TEMPLATE: &str = "  {spinner:.green} {percent:>3}% Verify {pos}/{len}";
 const SETUP_STAGE_COUNT: usize = 2;
+
+/// Lock file that keeps two runs from working on one output directory.
+pub const LOCK_FILE_NAME: &str = ".gphotos.lock";
+
+/// How often the manifest is saved while files are being organized.
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The scratch directory of a run plus the directories the run created only
+/// to hold it, which are removed again when they end up empty.
+struct Scratch {
+    temp_dir: archive::TempDir,
+    /// The scratch parent, when this run may remove it once empty.
+    remove_parent: Option<PathBuf>,
+    /// The output directory, when a dry run created it.
+    remove_output: Option<PathBuf>,
+}
+
+/// Turns scratch paths into names that still mean something after the scratch
+/// directory is gone: `<archive file>:<path inside the archive>`.
+#[derive(Default)]
+struct SourceNames {
+    root: PathBuf,
+    archives: Vec<String>,
+}
+
+impl SourceNames {
+    fn describe(&self, path: &Path) -> String {
+        let described = (|| {
+            let relative = path.strip_prefix(&self.root).ok()?;
+            let mut components = relative.components();
+            let batch = components.next()?.as_os_str().to_string_lossy();
+            if !batch.starts_with(archive::ARCHIVE_BATCH_DIR_PREFIX) {
+                return None;
+            }
+            let part: usize = components
+                .next()?
+                .as_os_str()
+                .to_string_lossy()
+                .parse()
+                .ok()?;
+            let archive = self.archives.get(part.checked_sub(1)?)?;
+            let inner: Vec<String> = components
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect();
+            Some(format!("{}:{}", archive, inner.join("/")))
+        })();
+        described.unwrap_or_else(|| path.display().to_string())
+    }
+}
+
+/// The manifest as it grows during organization, saved to disk at intervals so
+/// a run that is killed loses at most the last interval of records.
+struct Checkpoint {
+    manifest: Manifest,
+    last_save: Instant,
+}
+
+/// Take the output directory's lock, or explain who holds it.
+///
+/// Returns `Ok(None)` when the filesystem does not support locks; the run then
+/// proceeds without one and skips the cleanup that is only safe under it.
+fn lock_output(output: &Path) -> Result<Option<fs::File>, Box<dyn std::error::Error>> {
+    let path = output.join(LOCK_FILE_NAME);
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    // Fully qualified: newer std versions have `File` methods of the same
+    // name, which the minimum supported toolchain lacks.
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(file)),
+        // Compared by OS error code: the error kind std assigns to a contended
+        // lock differs between platforms and toolchain versions.
+        Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Err(format!(
+            "Another run is already using the output directory {}. Wait for it to finish, \
+             or pick a different --output.",
+            output.display()
+        )
+        .into()),
+        Err(e) => {
+            warn!(
+                "Could not lock {}: {}. Continuing without a lock; do not start a second run \
+                 on this output directory.",
+                path.display(),
+                e
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Scratch directories earlier runs left in the scratch parent.
+fn leftover_scratch_dirs(parent: &Path) -> Vec<PathBuf> {
+    let Ok(read_dir) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = read_dir
+        .flatten()
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|t| t.is_dir())
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(archive::TEMP_DIR_PREFIX)
+        })
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found
+}
 
 /// Configuration for a single run of the pipeline.
 ///
@@ -222,6 +333,9 @@ pub fn parse_size_string(size_str: &str) -> Result<u64, Box<dyn std::error::Erro
     if size_str.is_empty() {
         return Err("empty size value".into());
     }
+    if size_str.starts_with('-') {
+        return Err("size must not be negative".into());
+    }
 
     // Split the string into numeric and unit parts
     let mut numeric_part = String::new();
@@ -264,7 +378,12 @@ pub fn parse_size_string(size_str: &str) -> Result<u64, Box<dyn std::error::Erro
     };
 
     // Calculate the final value
-    Ok((numeric_value * multiplier as f64) as u64)
+    let bytes = (numeric_value * multiplier as f64) as u64;
+    if bytes == 0 {
+        // A zero limit would skip every file in every archive.
+        return Err("size must be greater than zero".into());
+    }
+    Ok(bytes)
 }
 
 /// Parse an optional size string. A parse failure is **fatal** because silently
@@ -396,8 +515,18 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
 
     info!("Input directory validated: {}", config.input.display());
 
+    // Sizes are parsed before anything is touched so a typo fails immediately
+    // rather than silently changing the limits.
+    let max_file_size = parse_optional_size("--max-file-size", config.max_file_size.as_ref())?;
+    let max_archive_size =
+        parse_optional_size("--max-archive-size", config.max_archive_size.as_ref())?;
+    if config.max_files == Some(0) {
+        return Err("invalid value '0' for --max-files: must be at least 1".into());
+    }
+
     // Validate output path (create if it doesn't exist)
-    if !config.output.exists() {
+    let created_output = !config.output.exists();
+    if created_output {
         fs::create_dir_all(&config.output)?;
         info!("Created output directory: {}", config.output.display());
     } else if !config.output.is_dir() {
@@ -421,6 +550,27 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
         }
     }
 
+    // One run per output directory: two would overwrite each other's manifest
+    // and could each see the other's files half-written. A dry run writes
+    // nothing here and takes no lock. The lock is released when `_lock` drops.
+    let _lock = if config.dry_run {
+        None
+    } else {
+        let lock = lock_output(&config.output)?;
+        if lock.is_some() {
+            // Safe only under the lock: nobody else can be writing these.
+            stats.stale_partials_removed = organizer::remove_stale_partial_files(&config.output);
+            if stats.stale_partials_removed > 0 {
+                warn!(
+                    "Removed {} incomplete file(s) left in {} by an earlier run that was killed",
+                    stats.stale_partials_removed,
+                    config.output.display()
+                );
+            }
+        }
+        lock
+    };
+
     // The resume manifest. `--force` still loads it because throwing away the
     // resume record of the rest of the library would be a much bigger hammer
     // than "reprocess the files in this run." It is not consulted below.
@@ -436,11 +586,28 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
         );
     }
 
-    // Sizes are parsed before anything is touched so a typo fails immediately
-    // rather than silently changing the limits.
-    let max_file_size = parse_optional_size("--max-file-size", config.max_file_size.as_ref())?;
-    let max_archive_size =
-        parse_optional_size("--max-archive-size", config.max_archive_size.as_ref())?;
+    // The library keeps the layout it was built with: files an earlier run
+    // placed are not moved. Say so instead of leaving a mixed library
+    // unexplained.
+    if !config.dry_run {
+        match manifest.layout() {
+            Some(previous) if previous != config.organize.as_str() => {
+                let message = format!(
+                    "This library was built with --organize {}; this run uses --organize {}. \
+                     Files that earlier runs placed stay where they are, and only new files \
+                     follow the new layout. Use an empty output directory to rebuild the \
+                     library in the new layout.",
+                    previous,
+                    config.organize.as_str()
+                );
+                warn!("{}", message);
+                crate::progress::eprintln(format!("\nWARNING: {}\n", message));
+            }
+            Some(_) => {}
+            None => manifest.set_layout(config.organize.as_str()),
+        }
+    }
+
     // Archive processing phase
     info!("Starting archive processing phase");
     overall_pb.set_message("Discovering archives");
@@ -456,6 +623,10 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
 
     // Finding nothing at all is a *failure*, not a silent success.
     if archive_files.is_empty() {
+        if config.dry_run && created_output {
+            // A dry run leaves nothing behind, including the directory it made.
+            let _ = fs::remove_dir(&config.output);
+        }
         overall_pb.finish_and_clear();
         let message = no_archives_message(&config.input, config.recursive);
         error!("{}", message);
@@ -499,6 +670,19 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
         }
     };
 
+    // Scratch directories left by runs that were killed take real disk space
+    // and nothing else points the user at them.
+    for leftover in leftover_scratch_dirs(&temp_dir_base) {
+        let message = format!(
+            "An earlier run left the scratch directory {} behind. Delete it to free its disk \
+             space once no other run is using it.",
+            leftover.display()
+        );
+        warn!("{}", message);
+        crate::progress::eprintln(format!("WARNING: {}", message));
+    }
+
+    let created_temp_base = !temp_dir_base.exists();
     let temp_dir = archive::TempDir::create_inside(&temp_dir_base).map_err(|e| {
         format!(
             "Could not create a temporary extraction directory inside {}: {}",
@@ -509,6 +693,26 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
 
     // Log the temp directory path on application startup
     info!("Using temporary directory: {}", temp_dir.path().display());
+    let scratch_root = temp_dir.path().to_path_buf();
+    let scratch = Scratch {
+        temp_dir,
+        // The default `<output>/temp` is ours to tidy; a `--temp-dir` the user
+        // named is removed only when this run created it.
+        remove_parent: (!config.keep_temp && (config.temp_dir.is_none() || created_temp_base))
+            .then(|| temp_dir_base.clone()),
+        remove_output: (config.dry_run && created_output).then(|| config.output.clone()),
+    };
+    let source_names = SourceNames {
+        root: scratch_root.clone(),
+        archives: archive_files
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string())
+            })
+            .collect(),
+    };
 
     set_processing_stage(
         &overall_pb,
@@ -518,9 +722,9 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
             if archive_files.len() == 1 { "" } else { "s" }
         ),
     );
-    let extraction_results = archive::extract_archives(
+    let mut extraction_results = archive::extract_archives(
         archive_files,
-        temp_dir.path(),
+        &scratch_root,
         max_file_size,
         max_archive_size,
         config.max_files,
@@ -529,10 +733,28 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
     // Honest accounting: only archives that actually extracted are counted, and
     // every failure is reported and reflected in the exit code.
     let mut archive_interrupted = false;
-    for (archive_path, result) in &extraction_results {
+    let mut source_hashes: HashMap<PathBuf, [u8; 32]> = HashMap::new();
+    for (archive_path, result) in extraction_results.iter_mut() {
         match result {
             Ok(summary) => {
                 stats.archives_extracted += 1;
+                source_hashes.extend(std::mem::take(&mut summary.source_hashes));
+                stats.entries_failed += summary.failed_entries.len();
+                for (entry, reason) in &summary.failed_entries {
+                    report_rows.push(ReportRow {
+                        phase: "archive-entry-failed",
+                        source: format!(
+                            "{}:{}",
+                            archive_path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().to_string())
+                                .unwrap_or_else(|| archive_path.display().to_string()),
+                            entry
+                        ),
+                        destination: String::new(),
+                        detail: format!("Entry was not extracted: {reason}"),
+                    });
+                }
                 stats.entries_skipped += summary.skipped_oversize + summary.skipped_unsafe;
                 if summary.skipped_oversize > 0 || summary.skipped_unsafe > 0 {
                     report_rows.push(ReportRow {
@@ -573,6 +795,13 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
             extraction_results.len()
         );
     }
+    if stats.entries_failed > 0 {
+        error!(
+            "{} archive entries could not be extracted and are missing from the library. \
+             Do not delete your originals",
+            stats.entries_failed
+        );
+    }
 
     if crate::is_shutdown() || archive_interrupted {
         return Ok(finish_interrupted(
@@ -580,7 +809,7 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
             report_rows,
             start_time,
             &config,
-            temp_dir,
+            scratch,
             Some(&manifest),
             &overall_pb,
         ));
@@ -593,7 +822,7 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
     set_processing_stage(&overall_pb, "Discovering media files");
 
     // Find all media files in the extracted content
-    let media_files = match metadata::find_media_files_with_stats(temp_dir.path(), &mut stats) {
+    let media_files = match metadata::find_media_files_with_stats(&scratch_root, &mut stats) {
         Ok(files) => {
             stats.media_files_found = files.len();
             files
@@ -615,13 +844,32 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
         }
     };
 
+    for path in &stats.orphan_sidecar_files {
+        report_rows.push(ReportRow {
+            phase: "orphan-sidecar",
+            source: source_names.describe(path),
+            destination: String::new(),
+            detail: "This JSON sidecar matched no media file".to_string(),
+        });
+    }
+    for path in &stats.ambiguous_sidecar_media {
+        report_rows.push(ReportRow {
+            phase: "sidecar-ambiguous",
+            source: source_names.describe(path),
+            destination: String::new(),
+            detail: "No sidecar in this file's own archive part, and more than one other part \
+                     holds a sidecar with its name; left unpaired"
+                .to_string(),
+        });
+    }
+
     if crate::is_shutdown() {
         return Ok(finish_interrupted(
             &mut stats,
             report_rows,
             start_time,
             &config,
-            temp_dir,
+            scratch,
             Some(&manifest),
             &overall_pb,
         ));
@@ -666,6 +914,19 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
                 stats.video_dates_written = exif_summary.video_dates_written;
                 stats.exif_mtime_only = exif_summary.mtime_only;
                 stats.exif_failures = exif_summary.failures.len();
+                stats.exif_too_large = exif_summary.too_large.len();
+                for path in &exif_summary.too_large {
+                    report_rows.push(ReportRow {
+                        phase: "exif-skipped-large",
+                        source: source_names.describe(path),
+                        destination: String::new(),
+                        detail: format!(
+                            "Larger than {} bytes; contents left as they are, modification \
+                             time set",
+                            exif::MAX_EXIF_REWRITE_BYTES
+                        ),
+                    });
+                }
                 exif_failures = std::mem::take(&mut exif_summary.failures);
                 if exif_summary.not_processed > 0 {
                     // Ctrl+C landed mid-phase.
@@ -700,7 +961,7 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
         for (source, detail) in exif_failures {
             report_rows.push(ReportRow {
                 phase: "exif",
-                source: source.display().to_string(),
+                source: source_names.describe(&source),
                 destination: String::new(),
                 detail,
             });
@@ -710,7 +971,7 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
             report_rows,
             start_time,
             &config,
-            temp_dir,
+            scratch,
             Some(&manifest),
             &overall_pb,
         ));
@@ -724,13 +985,52 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
     // source -> final output path, used to translate temp paths in the report.
     let mut destinations: HashMap<PathBuf, PathBuf> = HashMap::new();
 
+    // Records go into a copy of the manifest as files land, and that copy is
+    // saved at intervals. The organizer keeps reading the original for resume.
+    let checkpoint = std::sync::Mutex::new(Checkpoint {
+        manifest: if config.dry_run {
+            Manifest::default()
+        } else {
+            manifest.clone()
+        },
+        last_save: Instant::now(),
+    });
+    let on_placed = |placed: &organizer::Placed| {
+        let mut state = checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = state.manifest.record_with_source(
+            &config.output,
+            placed.hash.clone(),
+            placed.source_hash.clone(),
+            placed.date_source.map(|source| source.as_str().to_string()),
+            &placed.destination,
+        ) {
+            // Reported once, with a report row, when the run's records are
+            // merged below.
+            log::debug!(
+                "Could not checkpoint {}: {}",
+                placed.destination.display(),
+                e
+            );
+            return;
+        }
+        // On time only: with hard-link placement a thousand records can land
+        // in well under a second, and every save rewrites the whole manifest
+        // while the other workers wait on this lock.
+        if state.last_save.elapsed() >= CHECKPOINT_INTERVAL {
+            if let Err(e) = manifest::save_manifest(&state.manifest, &config.output) {
+                warn!("Could not save the resume manifest during the run: {}", e);
+            }
+            state.last_save = Instant::now();
+        }
+    };
+
     let options = organizer::OrganizeOptions {
         mode: config.organize,
         // Album names come from the folder each file sits in *under the
         // extraction root. Archives use isolated shard subtrees below this
         // scratch directory, but the immediate parent remains the Takeout
         // `<folder>` whose name determines album membership.
-        extract_root: Some(temp_dir.path()),
+        extract_root: Some(&scratch_root),
         dry_run: config.dry_run,
         dedup: !config.no_dedup,
         copy_sidecars: config.copy_sidecars,
@@ -741,6 +1041,16 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
             Some(&manifest)
         },
         record_manifest: !config.dry_run,
+        source_hashes: Some(&source_hashes),
+        on_placed: if config.dry_run {
+            None
+        } else {
+            Some(&on_placed)
+        },
+        // The scratch tree is deleted at the end of the run, so the library
+        // can take over its files without copying them. With `--keep-temp`
+        // the scratch files stay, and must stay separate from the library.
+        link_from_scratch: !config.keep_temp,
     };
     let organize_result = organizer::organize_media_files_with_options(
         media_metadata_pairs,
@@ -748,8 +1058,15 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
         &live_photo_dates,
         &options,
     );
-    // `options` is not used again, so its borrow of `manifest` ends here and the
-    // records collected below can be merged into it.
+    // `options` is not used again, so its borrow of `manifest` ends here. The
+    // checkpoint holds every record the organizer reported, including those
+    // of a run that was interrupted part-way.
+    if !config.dry_run {
+        manifest = checkpoint
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .manifest;
+    }
     match organize_result {
         Ok(summary) => {
             stats.files_organized = summary.organized;
@@ -762,6 +1079,8 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
             stats.sidecars_copied = summary.sidecars_copied;
             stats.planned_organize = summary.planned;
             stats.planned_duplicates = summary.planned_duplicates;
+            stats.file_time_dated = summary.file_time_dated.len();
+            stats.superseded_copies = summary.superseded.len();
             info!(
                 "Organization phase completed: {} organized, {} duplicates skipped, {} resumed, {} undated, {} errors",
                 summary.organized,
@@ -775,10 +1094,15 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
 
             // Everything the organizer placed goes into the resume manifest, so
             // an interrupted run can pick up where it stopped.
-            for (hash, destination) in &summary.records {
-                if let Err(error) =
-                    manifest.record(&config.output, hash.clone(), destination.as_path())
-                {
+            for placed in &summary.placements {
+                let destination = &placed.destination;
+                if let Err(error) = manifest.record_with_source(
+                    &config.output,
+                    placed.hash.clone(),
+                    placed.source_hash.clone(),
+                    placed.date_source.map(|source| source.as_str().to_string()),
+                    destination.as_path(),
+                ) {
                     error!(
                         "Could not record {} in the resume manifest: {}",
                         destination.display(),
@@ -797,7 +1121,7 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
             for (source, detail) in &summary.failures {
                 report_rows.push(ReportRow {
                     phase: "organize",
-                    source: source.display().to_string(),
+                    source: source_names.describe(source),
                     destination: String::new(),
                     detail: detail.clone(),
                 });
@@ -808,7 +1132,7 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
             for (source, detail) in &summary.warnings {
                 report_rows.push(ReportRow {
                     phase: "organize-warning",
-                    source: source.display().to_string(),
+                    source: source_names.describe(source),
                     destination: destinations
                         .get(source)
                         .map(|p| p.display().to_string())
@@ -820,7 +1144,7 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
             for source in &summary.derivatives {
                 report_rows.push(ReportRow {
                     phase: "derivative-skipped",
-                    source: source.display().to_string(),
+                    source: source_names.describe(source),
                     destination: String::new(),
                     detail: "Looks like a Google-generated derivative; skipped because \
                              --skip-derivatives was given"
@@ -836,9 +1160,37 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
             for (source, destination) in &summary.undated {
                 report_rows.push(ReportRow {
                     phase: "unknown-date",
-                    source: source.display().to_string(),
+                    source: source_names.describe(source),
                     destination: destination.display().to_string(),
                     detail: "No trustworthy capture date; review this file by hand".to_string(),
+                });
+            }
+
+            // Filed again now that a sidecar date is known. The older copy is
+            // the user's to remove: this tool never deletes from the library.
+            for (destination, older) in &summary.superseded {
+                report_rows.push(ReportRow {
+                    phase: "superseded-copy",
+                    source: older.display().to_string(),
+                    destination: destination.display().to_string(),
+                    detail: "An earlier run placed this file without a sidecar date. This run \
+                             found its date and filed it at the destination. The older copy in \
+                             the source column is still on disk; delete it if you do not need it"
+                        .to_string(),
+                });
+            }
+
+            // Dated, but only by the time stored for the archive entry. That
+            // can be the export time and not the capture time, so the user
+            // should be able to find these files.
+            for (source, destination) in &summary.file_time_dated {
+                report_rows.push(ReportRow {
+                    phase: "date-from-file-time",
+                    source: source_names.describe(source),
+                    destination: destination.display().to_string(),
+                    detail: "No sidecar date; filed by the file time stored in the archive, \
+                             which may not be the capture date"
+                        .to_string(),
                 });
             }
         }
@@ -863,7 +1215,7 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
             .unwrap_or_default();
         report_rows.push(ReportRow {
             phase: "exif",
-            source: source.display().to_string(),
+            source: source_names.describe(&source),
             destination,
             detail,
         });
@@ -921,7 +1273,7 @@ pub fn run(config: AppConfig) -> Result<RunOutcome, Box<dyn std::error::Error>> 
         report_rows,
         start_time,
         &config,
-        temp_dir,
+        scratch,
         Some(&manifest),
         FinalizeStatus {
             interrupted,
@@ -944,7 +1296,7 @@ fn finish_interrupted(
     report_rows: Vec<ReportRow>,
     start_time: Instant,
     config: &AppConfig,
-    temp_dir: archive::TempDir,
+    scratch: Scratch,
     manifest: Option<&Manifest>,
     overall_pb: &ProgressBar,
 ) -> RunOutcome {
@@ -953,7 +1305,7 @@ fn finish_interrupted(
         report_rows,
         start_time,
         config,
-        temp_dir,
+        scratch,
         manifest,
         FinalizeStatus {
             interrupted: true,
@@ -974,7 +1326,7 @@ fn finalize(
     report_rows: Vec<ReportRow>,
     start_time: Instant,
     config: &AppConfig,
-    temp_dir: archive::TempDir,
+    scratch: Scratch,
     manifest: Option<&Manifest>,
     status: FinalizeStatus<'_>,
 ) {
@@ -1011,6 +1363,11 @@ fn finalize(
         }
     }
 
+    let Scratch {
+        temp_dir,
+        remove_parent,
+        remove_output,
+    } = scratch;
     if config.keep_temp {
         let kept = temp_dir.keep();
         crate::progress::println(format!(
@@ -1019,6 +1376,14 @@ fn finalize(
         ));
     } else {
         drop(temp_dir);
+        // `remove_dir` only removes an empty directory, so anything else that
+        // lives in these directories keeps them in place.
+        if let Some(parent) = remove_parent {
+            let _ = fs::remove_dir(parent);
+        }
+        if let Some(output) = remove_output {
+            let _ = fs::remove_dir(output);
+        }
     }
 
     overall_pb.inc(1);
@@ -1027,10 +1392,15 @@ fn finalize(
     stats::generate_summary(stats);
 
     if interrupted {
-        crate::progress::println(format!(
-            "Interrupted before completion. Media extensions searched: {}",
-            MEDIA_EXTENSIONS.join(", ")
-        ));
+        crate::progress::println(if config.dry_run {
+            "Interrupted before completion.".to_string()
+        } else {
+            format!(
+                "Interrupted before completion. Run the same command again to continue: files \
+                 already in {} are not copied a second time.",
+                config.output.display()
+            )
+        });
     }
 }
 

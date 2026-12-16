@@ -37,6 +37,14 @@ Timestamps that look like extraction time, lie implausibly near the Unix epoch,
 or cannot be read are not treated as capture dates. Such files go to
 `unknown-date/`.
 
+The metadata phase embeds the same sidecar date that organization files by:
+`photoTakenTime`, or `creationTime` when `photoTakenTime` is absent or invalid.
+
+A date from source 4 is the weakest. The archive can hold the capture time, the
+upload time, or the export time for an entry. The program counts files dated
+this way in the summary and writes each one to the CSV report under
+`date-from-file-time`.
+
 ## Image metadata
 
 For formats supported by the pure-Rust EXIF writer, available sidecar fields are
@@ -61,6 +69,11 @@ preserved. The original Takeout archive remains unchanged.
 EXIF is currently written for discovered JPEG, PNG, HEIC/HEIF, AVIF, TIFF, and
 WebP files. Other recognized still or RAW formats retain corrected filesystem
 timestamps but are not promised embedded EXIF support.
+
+The EXIF writer holds a whole image in memory, so the program does not rewrite
+an image larger than 512 MiB. Such a file keeps its contents, receives a
+corrected modification time, and appears in the CSV report under
+`exif-skipped-large`.
 
 ## Timezones
 

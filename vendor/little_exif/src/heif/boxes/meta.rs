@@ -102,9 +102,11 @@ impl MetaBox {
         return None;
     }
 
-    pub(crate) fn create_new_item_reference_box_if_none_exists_yet(&mut self) -> u64 {
+    pub(crate) fn create_new_item_reference_box_if_none_exists_yet(
+        &mut self,
+    ) -> Result<u64, std::io::Error> {
         if self.get_item_reference_box().is_some() {
-            return 0;
+            return Ok(0);
         }
 
         let new_iref_box = ItemReferenceBox::new();
@@ -113,12 +115,16 @@ impl MetaBox {
         let index = self
             .other_boxes
             .iter()
-            .position(|x| x.get_header().get_box_type() == BoxType::iinf)
-            .expect("Could not find iinf box to insert iref before");
+            .position(|x| x.get_header().get_box_type() == BoxType::iinf);
+        // Local patch: a malformed file can lack the iinf box. Report that as
+        // an error instead of panicking.
+        let Some(index) = index else {
+            return io_error!(InvalidData, "Could not find iinf box to insert iref before");
+        };
 
         self.other_boxes.insert(index, Box::new(new_iref_box));
 
-        return new_iref_box_size;
+        return Ok(new_iref_box_size);
     }
 }
 
