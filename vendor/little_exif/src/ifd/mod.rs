@@ -179,6 +179,21 @@ impl ImageFileDirectory {
                 data_cursor.set_position(data_begin_position);
                 data_cursor.seek(std::io::SeekFrom::Current(hex_offset as i64))?;
 
+                // Local patch: `byte_count` comes from the file. Check it
+                // against the bytes that are left before allocating, so a
+                // small file cannot request a multi-gigabyte buffer.
+                let remaining =
+                    (data_cursor.get_ref().len() as u64).saturating_sub(data_cursor.position());
+                if u64::from(byte_count) > remaining {
+                    return io_error!(
+                        UnexpectedEof,
+                        format!(
+                            "Tag 0x{:04x} claims more data than the file holds!",
+                            hex_tag
+                        )
+                    );
+                }
+
                 // Read the raw data
                 let mut raw_data_buffer = vec![0u8; byte_count as usize];
                 data_cursor.read_exact(&mut raw_data_buffer)?;

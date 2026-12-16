@@ -114,8 +114,11 @@ The process has three relevant sizes:
 - the organized output library.
 
 The default scratch parent is `<output>/temp`, so extraction and output normally
-share a volume. Plan for roughly twice the uncompressed library size there. If
-another disk has more room, select it explicitly:
+share a volume. On a shared volume the tool links each extracted file into the
+library and copies nothing, so plan for the uncompressed library size there,
+plus room for album copies in `date-album` mode. With scratch on a different
+volume, the scratch volume and the output volume each need the uncompressed
+library size. If another disk has more room, select it explicitly:
 
 ```bash
 takeout-helper-gphotos --temp-dir /mnt/large-scratch \
@@ -159,7 +162,7 @@ takeout-helper-gphotos --verify \
 The progress display names each stage, including verification. Verification
 reads and hashes every media path recorded in the manifest, so it can take
 several minutes for a large library even when all earlier work succeeded. Its
-per-file counter and estimated time continue updating while that scan runs.
+per-file counter continues updating while that scan runs.
 
 Exit code `0` means the run completed without recorded failures. Exit code `1`
 means output may still have been produced, but the summary and

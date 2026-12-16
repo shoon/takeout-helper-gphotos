@@ -5,6 +5,7 @@ use crate::dedup;
 use crate::manifest::Manifest;
 use indicatif::ProgressBar;
 use log::{debug, error, info};
+use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
 /// Result of the verification pass
@@ -56,55 +57,80 @@ fn verify_organized_files_inner(
 ) -> VerifyResult {
     info!("Starting verification pass on {}", output_dir.display());
 
-    let mut verified = 0;
-    let mut missing = Vec::new();
-    let mut mismatched = Vec::new();
+    // Hashing is the whole cost of this pass, so the entries are checked in
+    // parallel like every other heavy phase.
+    enum Check {
+        Verified,
+        Missing(PathBuf),
+        Mismatched(PathBuf),
+        NotChecked,
+    }
 
-    for entry in manifest.entries() {
-        if crate::is_shutdown() {
-            info!("Verification interrupted by shutdown request");
-            break;
-        }
+    let entries: Vec<_> = manifest.entries().collect();
+    let checks: Vec<Check> = entries
+        .par_iter()
+        .map(|entry| {
+            if crate::is_shutdown() {
+                return Check::NotChecked;
+            }
 
-        let output_path = entry.resolve(output_dir);
-
-        if !output_path.exists() {
-            error!(
-                "Verification failed: missing file {}",
-                output_path.display()
-            );
-            missing.push(output_path);
-        } else {
-            // Verify hash
-            match dedup::compute_file_hash(&output_path) {
-                Ok(hash) => {
-                    if hash == entry.hash {
+            let output_path = entry.resolve(output_dir);
+            let check = if !output_path.exists() {
+                error!(
+                    "Verification failed: missing file {}",
+                    output_path.display()
+                );
+                Check::Missing(output_path)
+            } else {
+                match dedup::compute_file_hash(&output_path) {
+                    Ok(hash) if hash == entry.hash => {
                         debug!("Verified: {}", output_path.display());
-                        verified += 1;
-                    } else {
+                        Check::Verified
+                    }
+                    Ok(hash) => {
                         error!(
                             "Verification failed: hash mismatch for {} (expected {}, got {})",
                             output_path.display(),
                             entry.hash,
                             hash
                         );
-                        mismatched.push(output_path.clone());
+                        Check::Mismatched(output_path)
+                    }
+                    Err(e) => {
+                        error!(
+                            "Verification failed: could not hash {}: {}",
+                            output_path.display(),
+                            e
+                        );
+                        Check::Mismatched(output_path)
                     }
                 }
-                Err(e) => {
-                    error!(
-                        "Verification failed: could not hash {}: {}",
-                        output_path.display(),
-                        e
-                    );
-                    mismatched.push(output_path.clone());
-                }
-            }
-        }
+            };
 
-        if let Some(progress) = progress {
-            progress.inc(1);
+            if let Some(progress) = progress {
+                progress.inc(1);
+            }
+            check
+        })
+        .collect();
+
+    let mut verified = 0;
+    let mut missing = Vec::new();
+    let mut mismatched = Vec::new();
+    let mut not_checked = 0usize;
+    for check in checks {
+        match check {
+            Check::Verified => verified += 1,
+            Check::Missing(path) => missing.push(path),
+            Check::Mismatched(path) => mismatched.push(path),
+            Check::NotChecked => not_checked += 1,
         }
+    }
+    if not_checked > 0 {
+        info!(
+            "Verification interrupted by shutdown request: {} entries were not checked",
+            not_checked
+        );
     }
 
     info!(

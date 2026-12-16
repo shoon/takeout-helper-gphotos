@@ -297,7 +297,7 @@ impl HeifContainer {
             // and get the size delta of the new box for extents
             let mut iref_size_delta = self
                 .get_meta_box_mut()?
-                .create_new_item_reference_box_if_none_exists_yet();
+                .create_new_item_reference_box_if_none_exists_yet()?;
 
             // Acquire the item location, the item information and the item
             // reference boxes that are inside the meta box. For some reason,

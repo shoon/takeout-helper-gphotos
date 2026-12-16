@@ -3,7 +3,9 @@
 
 //! The `.gphotos-manifest.json` resume manifest.
 //!
-//! Version 2 records one entry for every organized output path. Paths are
+//! Version 3 records one entry for every organized output path, the hash of
+//! the source file each one came from, and the layout the library was built
+//! with. Version 2 files (no source hashes, no layout) load unchanged. Paths are
 //! stored relative to the output directory, so moving the library or invoking
 //! the program from another working directory does not invalidate them. A
 //! content-hash index keeps resume checks fast without collapsing distinct
@@ -19,7 +21,9 @@ use std::path::{Component, Path, PathBuf};
 /// Name of the manifest file inside the output directory.
 pub const MANIFEST_FILE_NAME: &str = ".gphotos-manifest.json";
 
-const MANIFEST_VERSION: u32 = 2;
+const MANIFEST_VERSION: u32 = 3;
+/// Oldest list-style manifest version that still loads as-is.
+const OLDEST_COMPATIBLE_VERSION: u32 = 2;
 
 /// One organized file, as recorded by a previous or the current run.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -31,6 +35,18 @@ pub struct ManifestEntry {
     pub relative_path: PathBuf,
     /// Unix timestamp of when the file was processed.
     pub processed_at: u64,
+    /// Blake3 hash of the file as it came out of the archive, before any
+    /// metadata was written into it. Resume matches on this, so a change in
+    /// what the metadata phase writes (a different `--timezone`, a newer
+    /// release) does not make an already organized photo look new. Absent in
+    /// entries written by earlier releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hash: Option<String>,
+    /// How the run that placed this file dated it: `sidecar`, `live-photo`,
+    /// `file-time` or `none`. A later run that finds a sidecar date for a file
+    /// placed without one files it again in the right folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_source: Option<String>,
 }
 
 impl ManifestEntry {
@@ -45,7 +61,12 @@ impl ManifestEntry {
 pub struct Manifest {
     entries: Vec<ManifestEntry>,
     hash_index: HashMap<String, Vec<usize>>,
+    source_index: HashMap<String, Vec<usize>>,
     path_index: HashMap<PathBuf, usize>,
+    layout: Option<String>,
+    /// Entries with no source hash, kept as a count so the per-file resume
+    /// check does not scan the manifest.
+    without_source_hash: usize,
 }
 
 impl Manifest {
@@ -78,7 +99,10 @@ impl Manifest {
         let mut manifest = Self {
             entries: validated,
             hash_index: HashMap::new(),
+            source_index: HashMap::new(),
             path_index: HashMap::new(),
+            layout: None,
+            without_source_hash: 0,
         };
         manifest.rebuild_indexes();
         manifest
@@ -86,9 +110,21 @@ impl Manifest {
 
     fn rebuild_indexes(&mut self) {
         self.hash_index.clear();
+        self.source_index.clear();
         self.path_index.clear();
+        self.without_source_hash = self
+            .entries
+            .iter()
+            .filter(|entry| entry.source_hash.is_none())
+            .count();
 
         for (index, entry) in self.entries.iter().enumerate() {
+            if let Some(source_hash) = &entry.source_hash {
+                self.source_index
+                    .entry(source_hash.clone())
+                    .or_default()
+                    .push(index);
+            }
             self.hash_index
                 .entry(entry.hash.clone())
                 .or_default()
@@ -149,6 +185,67 @@ impl Manifest {
         first_destination
     }
 
+    /// Find an existing destination for a source file, by the hash it had
+    /// when it came out of the archive.
+    ///
+    /// Same rule as [`Self::resume_destination`]: every path recorded for the
+    /// source must still exist.
+    pub fn resume_destination_by_source(
+        &self,
+        output_dir: &Path,
+        source_hash: &str,
+    ) -> Option<PathBuf> {
+        self.resume_by_source(output_dir, source_hash)
+            .map(|(destination, _)| destination)
+    }
+
+    /// As [`Self::resume_destination_by_source`], also saying whether the
+    /// destination was dated without a sidecar (`file-time` or `none`).
+    ///
+    /// When the source was placed more than once, a destination dated from a
+    /// sidecar wins: it is the one a later, better-informed run chose.
+    pub fn resume_by_source(
+        &self,
+        output_dir: &Path,
+        source_hash: &str,
+    ) -> Option<(PathBuf, bool)> {
+        let mut best: Option<(PathBuf, bool)> = None;
+        for index in self.source_index.get(source_hash)? {
+            let entry = self.entries.get(*index)?;
+            let destination = entry.resolve(output_dir);
+            if !destination.exists() {
+                debug!(
+                    "Manifest entry for source {} points at {}, which no longer exists; reprocessing",
+                    source_hash,
+                    destination.display()
+                );
+                return None;
+            }
+            let weakly_dated = matches!(entry.date_source.as_deref(), Some("file-time" | "none"));
+            match &best {
+                Some((_, best_is_weak)) if !*best_is_weak || weakly_dated => {}
+                _ => best = Some((destination, weakly_dated)),
+            }
+        }
+        best
+    }
+
+    /// Whether any entry lacks a source hash (written by an older release).
+    /// Resume then also has to match on output content.
+    pub fn has_entries_without_source_hash(&self) -> bool {
+        self.without_source_hash > 0
+    }
+
+    /// The `--organize` layout recorded by the run that built this library.
+    pub fn layout(&self) -> Option<&str> {
+        self.layout.as_deref()
+    }
+
+    /// Record the layout this library is built with.
+    pub fn set_layout(&mut self, layout: &str) {
+        self.layout = Some(layout.to_string());
+    }
+
     /// Record content at an output path.
     ///
     /// `output_path` must be contained by `output_dir`. Only its relative path
@@ -160,28 +257,58 @@ impl Manifest {
         hash: String,
         output_path: &Path,
     ) -> io::Result<()> {
+        self.record_with_source(output_dir, hash, None, None, output_path)
+    }
+
+    /// As [`Self::record`], also storing the hash of the source file the
+    /// output was made from and how the file was dated. A `None` keeps
+    /// whatever value the path already had.
+    pub fn record_with_source(
+        &mut self,
+        output_dir: &Path,
+        hash: String,
+        source_hash: Option<String>,
+        date_source: Option<String>,
+        output_path: &Path,
+    ) -> io::Result<()> {
         let relative_path = relative_to_output_dir(output_dir, output_path)?;
         let processed_at = current_unix_timestamp();
 
         if let Some(index) = self.path_index.get(&relative_path).copied() {
             let previous_hash = self.entries[index].hash.clone();
+            let previous_source = self.entries[index].source_hash.clone();
+            let source_hash = source_hash.or_else(|| previous_source.clone());
+            let date_source = date_source.or_else(|| self.entries[index].date_source.clone());
+            let changed = previous_hash != hash || previous_source != source_hash;
             self.entries[index] = ManifestEntry {
-                hash: hash.clone(),
+                hash,
                 relative_path,
                 processed_at,
+                source_hash,
+                date_source,
             };
 
-            if previous_hash != hash {
+            if changed {
                 self.rebuild_indexes();
             }
             return Ok(());
         }
 
         let index = self.entries.len();
+        match &source_hash {
+            Some(source_hash) => self
+                .source_index
+                .entry(source_hash.clone())
+                .or_default()
+                .push(index),
+            None => self.without_source_hash += 1,
+        }
         self.entries.push(ManifestEntry {
             hash: hash.clone(),
             relative_path: relative_path.clone(),
             processed_at,
+            source_hash,
+            date_source,
         });
         self.hash_index.entry(hash).or_default().push(index);
         self.path_index.insert(relative_path, index);
@@ -202,6 +329,8 @@ impl Manifest {
 #[derive(Serialize, Deserialize)]
 struct ManifestFile {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<String>,
     entries: Vec<ManifestEntry>,
 }
 
@@ -249,9 +378,16 @@ pub fn load_manifest(output_dir: &Path) -> Manifest {
     };
 
     let manifest = match value.get("version").and_then(|version| version.as_u64()) {
-        Some(version) if version == u64::from(MANIFEST_VERSION) => {
+        Some(version)
+            if (u64::from(OLDEST_COMPATIBLE_VERSION)..=u64::from(MANIFEST_VERSION))
+                .contains(&version) =>
+        {
             match serde_json::from_value::<ManifestFile>(value) {
-                Ok(file) => Manifest::from_entries(file.entries),
+                Ok(file) => {
+                    let mut manifest = Manifest::from_entries(file.entries);
+                    manifest.layout = file.layout;
+                    manifest
+                }
                 Err(error) => {
                     warn!("Failed to parse manifest: {}. Starting fresh.", error);
                     return Manifest::default();
@@ -297,6 +433,8 @@ fn migrate_legacy_manifest(legacy: LegacyManifest, output_dir: &Path) -> Manifes
                 hash,
                 relative_path,
                 processed_at: entry.processed_at,
+                source_hash: None,
+                date_source: None,
             }),
             Err(error) => warn!(
                 "Could not migrate legacy manifest path {}: {}",
@@ -322,14 +460,31 @@ pub fn save_manifest(manifest: &Manifest, output_dir: &Path) -> io::Result<PathB
     let temp_path = output_dir.join(format!("{}.tmp", MANIFEST_FILE_NAME));
     let file = ManifestFile {
         version: MANIFEST_VERSION,
+        layout: manifest.layout.clone(),
         entries: manifest.entries.clone(),
     };
 
     let content = serde_json::to_string_pretty(&file).map_err(io::Error::other)?;
-    fs::write(&temp_path, content)?;
+    // Flush the new contents to disk before the rename, so a power loss
+    // leaves either the old manifest or the complete new one.
+    let write_result = (|| -> io::Result<()> {
+        use std::io::Write as _;
+        let mut temp_file = fs::File::create(&temp_path)?;
+        temp_file.write_all(content.as_bytes())?;
+        temp_file.sync_all()
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
     if let Err(error) = fs::rename(&temp_path, &manifest_path) {
         let _ = fs::remove_file(&temp_path);
         return Err(error);
+    }
+    // Persist the rename itself where the platform allows opening a directory.
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(output_dir) {
+        let _ = dir.sync_all();
     }
 
     info!(
@@ -839,6 +994,90 @@ mod tests {
                 .path()
                 .join(format!("{}.tmp", MANIFEST_FILE_NAME))
                 .exists()
+        );
+    }
+
+    #[test]
+    fn source_hash_resume_and_roundtrip() {
+        let temp_dir = TempDir::new().unwrap();
+        let output_dir = temp_dir.path().join("library");
+        let output_path = output_dir.join("2023/01/photo.jpg");
+        create_file(&output_path, b"photo");
+
+        let mut manifest = Manifest::default();
+        manifest.set_layout("date");
+        manifest
+            .record_with_source(
+                &output_dir,
+                "out-hash".to_string(),
+                Some("src-hash".to_string()),
+                Some("sidecar".to_string()),
+                &output_path,
+            )
+            .unwrap();
+        assert!(!manifest.has_entries_without_source_hash());
+
+        save_manifest(&manifest, &output_dir).unwrap();
+        let loaded = load_manifest(&output_dir);
+        assert_eq!(loaded.layout(), Some("date"));
+        assert_eq!(
+            loaded.resume_destination_by_source(&output_dir, "src-hash"),
+            Some(output_path.clone())
+        );
+        assert_eq!(
+            loaded.resume_destination_by_source(&output_dir, "out-hash"),
+            None
+        );
+
+        // Recording the path again without a source keeps the one it had.
+        let mut loaded = loaded;
+        loaded
+            .record(&output_dir, "out-hash".to_string(), &output_path)
+            .unwrap();
+        assert_eq!(
+            loaded.lookup("out-hash").unwrap().source_hash.as_deref(),
+            Some("src-hash")
+        );
+
+        fs::remove_file(&output_path).unwrap();
+        assert_eq!(
+            loaded.resume_destination_by_source(&output_dir, "src-hash"),
+            None
+        );
+    }
+
+    #[test]
+    fn version_2_manifest_loads_and_reports_missing_source_hashes() {
+        let temp_dir = TempDir::new().unwrap();
+        let output_dir = temp_dir.path();
+        create_file(&output_dir.join("2023/01/photo.jpg"), b"photo");
+        fs::write(
+            output_dir.join(MANIFEST_FILE_NAME),
+            r#"{"version": 2, "entries": [{"hash": "h", "path": "2023/01/photo.jpg", "processed_at": 1}]}"#,
+        )
+        .unwrap();
+
+        let mut loaded = load_manifest(output_dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.layout(), None);
+        assert!(loaded.has_entries_without_source_hash());
+        assert!(loaded.resume_destination(output_dir, "h").is_some());
+
+        // A later run that matches the entry by content adds the source hash.
+        loaded
+            .record_with_source(
+                output_dir,
+                "h".to_string(),
+                Some("s".to_string()),
+                None,
+                &output_dir.join("2023/01/photo.jpg"),
+            )
+            .unwrap();
+        assert!(!loaded.has_entries_without_source_hash());
+        assert!(
+            loaded
+                .resume_destination_by_source(output_dir, "s")
+                .is_some()
         );
     }
 }

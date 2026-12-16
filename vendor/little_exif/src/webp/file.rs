@@ -66,7 +66,17 @@ fn get_next_chunk<T: Seek + Read>(file: &mut T) -> Result<RiffChunk, std::io::Er
     let mut chunk_length = from_u8_vec_res_macro!(u32, &chunk_start[4..8], &Endian::Little)?;
 
     // Account for the possible padding byte
-    chunk_length += chunk_length % 2;
+    chunk_length = chunk_length.saturating_add(chunk_length % 2);
+
+    // Local patch: `chunk_length` comes from the file. Check it against the
+    // bytes that are left before allocating.
+    let position = file.stream_position()?;
+    let end = file.seek(SeekFrom::End(0))?;
+    file.seek(SeekFrom::Start(position))?;
+    let remaining = end.saturating_sub(position);
+    if u64::from(chunk_length) > remaining {
+        return io_error!(Other, "RIFF chunk claims more data than the file holds");
+    }
 
     // Read RIFF chunk data
     let mut chunk_data_buffer = vec![0u8; chunk_length as usize];

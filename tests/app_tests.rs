@@ -335,7 +335,7 @@ fn verify_checks_each_path_when_files_have_identical_content() {
 }
 
 /// Version 1 retained only one path per content hash. A forced pass must reuse
-/// existing files while rebuilding complete version 2 verification records.
+/// existing files while rebuilding complete verification records.
 #[test]
 fn force_rebuilds_a_legacy_manifest_with_identical_content_paths() {
     let mut entries = takeout_entries("Photos from 2021", "IMG_0001.mp4", "same bytes");
@@ -380,7 +380,7 @@ fn force_rebuilds_a_legacy_manifest_with_identical_content_paths() {
 
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 2);
+    assert_eq!(saved["version"], 3);
     assert_eq!(saved["entries"].as_array().unwrap().len(), 2);
 }
 
@@ -524,4 +524,473 @@ fn copy_sidecars_places_the_json_next_to_the_photo() {
             .join("IMG_0001.mp4.supplemental-metadata.json")
             .exists()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for the integrity and resume fixes
+// ---------------------------------------------------------------------------
+
+const TINY_JPG: &[u8] = include_bytes!("fixtures/tiny.jpg");
+
+/// Build a zip with stored (uncompressed) entries, so a test can find and
+/// damage one entry's bytes inside the archive file.
+fn write_stored_zip(path: &Path, entries: &[(String, Vec<u8>)]) {
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, contents) in entries {
+        zip.start_file(name.as_str(), options).unwrap();
+        zip.write_all(contents).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+fn report(fixture: &Fixture) -> String {
+    std::fs::read_to_string(
+        fixture
+            .output
+            .join(takeout_helper_gphotos::REPORT_FILE_NAME),
+    )
+    .unwrap_or_default()
+}
+
+fn media_files(fixture: &Fixture) -> Vec<PathBuf> {
+    fixture
+        .output_tree()
+        .into_iter()
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|e| e == "mp4" || e == "jpg" || e == "heic")
+        })
+        .collect()
+}
+
+/// A corrupt entry must not reach the library, must not take the entries
+/// after it down with it, and must be named in the report.
+#[test]
+fn corrupt_zip_entry_is_dropped_and_the_rest_survive() {
+    let fixture = Fixture::new(Vec::new());
+    let mut entries = takeout_entries("Photos from 2021", "IMG_0001.mp4", "first");
+    entries.extend(takeout_entries(
+        "Photos from 2021",
+        "IMG_0002.mp4",
+        "CORRUPT-ME-CORRUPT-ME",
+    ));
+    entries.extend(takeout_entries("Photos from 2021", "IMG_0003.mp4", "third"));
+    let archive = fixture.input.join("takeout-20210101T000000Z-001.zip");
+    write_stored_zip(&archive, &entries);
+
+    let mut bytes = std::fs::read(&archive).unwrap();
+    let needle = b"CORRUPT-ME-CORRUPT-ME";
+    let at = bytes
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .unwrap();
+    bytes[at] ^= 0xff;
+    std::fs::write(&archive, bytes).unwrap();
+
+    let outcome = fixture.run(fixture.config());
+    let stats = outcome.stats();
+
+    assert_eq!(stats.archives_extracted, 1, "the archive itself is usable");
+    assert_eq!(stats.entries_failed, 1);
+    assert_eq!(stats.files_organized, 2);
+    assert_eq!(outcome.exit_code(), 1, "a lost photo is a failure");
+    assert!(fixture.output.join("2021/01/IMG_0001.mp4").exists());
+    assert!(fixture.output.join("2021/01/IMG_0003.mp4").exists());
+    assert_eq!(
+        media_files(&fixture).len(),
+        2,
+        "the corrupt entry must not be organized: {:?}",
+        fixture.output_tree()
+    );
+    let report = report(&fixture);
+    assert!(report.contains("archive-entry-failed"), "{report}");
+    assert!(report.contains("IMG_0002.mp4"), "{report}");
+}
+
+/// An entry the filesystem cannot store costs that entry, not the archive.
+#[cfg(unix)]
+#[test]
+fn unstorable_entry_name_does_not_abort_the_archive() {
+    let long_name = format!("{}.mp4", "L".repeat(300));
+    let mut entries = takeout_entries("Photos from 2021", "IMG_0001.mp4", "first");
+    entries.push((
+        format!("Takeout/Google Photos/Photos from 2021/{long_name}"),
+        b"unstorable".to_vec(),
+    ));
+    entries.extend(takeout_entries("Photos from 2021", "IMG_0003.mp4", "third"));
+    let fixture = Fixture::new(entries);
+
+    let outcome = fixture.run(fixture.config());
+    let stats = outcome.stats();
+
+    assert_eq!(stats.archives_extracted, 1);
+    assert_eq!(stats.archives_failed, 0);
+    assert_eq!(stats.entries_failed, 1);
+    assert_eq!(stats.files_organized, 2);
+    assert!(fixture.output.join("2021/01/IMG_0003.mp4").exists());
+    assert_eq!(outcome.exit_code(), 1);
+}
+
+/// Takeout can put a photo in one part and its sidecar in the next. The pair
+/// must still be made when no other part offers a competing sidecar.
+#[test]
+fn sidecar_in_another_part_is_paired() {
+    let fixture = Fixture::new(vec![(
+        "Takeout/Google Photos/Photos from 2021/IMG_0001.mp4".to_string(),
+        b"media".to_vec(),
+    )]);
+    write_zip(
+        &fixture.input.join("takeout-20210101T000000Z-002.zip"),
+        &[
+            (
+                "Takeout/Google Photos/Photos from 2021/IMG_0001.mp4.supplemental-metadata.json"
+                    .to_string(),
+                format!(r#"{{"photoTakenTime": {{"timestamp": "{TAKEN_AT}"}}}}"#).into_bytes(),
+            ),
+            (
+                "Takeout/Google Photos/Photos from 2021/ghost.jpg.supplemental-metadata.json"
+                    .to_string(),
+                br#"{"photoTakenTime": {"timestamp": "1"}}"#.to_vec(),
+            ),
+        ],
+    );
+
+    let outcome = fixture.run(fixture.config());
+    let stats = outcome.stats();
+
+    assert_eq!(stats.cross_part_pairs, 1);
+    assert_eq!(stats.metadata_json_files_found, 1);
+    assert_eq!(stats.files_without_metadata, 0);
+    assert!(fixture.output.join("2021/01/IMG_0001.mp4").exists());
+    // The second sidecar sits in a directory with no media at all and must
+    // still be counted and reported.
+    assert_eq!(stats.orphan_sidecars, 1);
+    assert!(report(&fixture).contains("orphan-sidecar"));
+}
+
+/// Two other parts each offering a sidecar is a guess the tool must not make.
+#[test]
+fn sidecar_offered_by_two_other_parts_is_left_unpaired() {
+    let fixture = Fixture::new(vec![(
+        "Takeout/Google Photos/Photos from 2021/IMG_0001.mp4".to_string(),
+        b"media".to_vec(),
+    )]);
+    for (part, taken_at) in [("002", "1609459200"), ("003", "1640995200")] {
+        write_zip(
+            &fixture
+                .input
+                .join(format!("takeout-20210101T000000Z-{part}.zip")),
+            &[(
+                "Takeout/Google Photos/Photos from 2021/IMG_0001.mp4.supplemental-metadata.json"
+                    .to_string(),
+                format!(r#"{{"photoTakenTime": {{"timestamp": "{taken_at}"}}}}"#).into_bytes(),
+            )],
+        );
+    }
+
+    let outcome = fixture.run(fixture.config());
+    let stats = outcome.stats();
+
+    assert_eq!(stats.cross_part_pairs, 0);
+    assert_eq!(stats.files_without_metadata, 1);
+    assert_eq!(stats.ambiguous_sidecar_media.len(), 1);
+    assert_eq!(stats.orphan_sidecars, 2);
+    assert!(report(&fixture).contains("sidecar-ambiguous"));
+}
+
+/// Resume identity is the source file, not the bytes the metadata phase wrote.
+/// A different `--timezone` on a later run must not add a second copy.
+#[test]
+fn changing_the_timezone_does_not_duplicate_the_library() {
+    let mut entries = vec![(
+        "Takeout/Google Photos/Photos from 2021/IMG_0001.jpg".to_string(),
+        TINY_JPG.to_vec(),
+    )];
+    entries.push((
+        "Takeout/Google Photos/Photos from 2021/IMG_0001.jpg.supplemental-metadata.json"
+            .to_string(),
+        format!(r#"{{"photoTakenTime": {{"timestamp": "{TAKEN_AT}"}}}}"#).into_bytes(),
+    ));
+    let fixture = Fixture::new(entries);
+
+    let first = fixture.run(fixture.config());
+    assert_eq!(first.stats().files_organized, 1);
+    assert_eq!(first.stats().exif_written, 1);
+
+    let second = fixture.run(AppConfig {
+        timezone: Some(chrono_tz::Asia::Tokyo),
+        ..fixture.config()
+    });
+    assert_eq!(second.stats().resumed_skips, 1);
+    assert_eq!(second.stats().files_organized, 0);
+    assert_eq!(
+        media_files(&fixture),
+        vec![PathBuf::from("2021/01/IMG_0001.jpg")],
+        "no _1 copy may appear"
+    );
+}
+
+/// With the default scratch location, a dry run must leave no trace: not the
+/// scratch parent, and not an output directory it had to create.
+#[test]
+fn dry_run_with_default_scratch_leaves_no_output_directory() {
+    let fixture = Fixture::new(takeout_entries(
+        "Photos from 2021",
+        "IMG_0001.mp4",
+        "photo one",
+    ));
+    let output = fixture.output.join("not-created-yet");
+
+    let outcome = fixture.run(AppConfig {
+        dry_run: true,
+        output: output.clone(),
+        temp_dir: None,
+        ..fixture.config()
+    });
+
+    assert_eq!(outcome.stats().planned_organize, 1);
+    assert!(!output.exists(), "a dry run created {}", output.display());
+}
+
+/// A real run with the default scratch location must not leave an empty
+/// `temp` directory in the finished library.
+#[test]
+fn default_scratch_parent_is_removed_after_a_real_run() {
+    let fixture = Fixture::new(takeout_entries(
+        "Photos from 2021",
+        "IMG_0001.mp4",
+        "photo one",
+    ));
+    let outcome = fixture.run(AppConfig {
+        temp_dir: None,
+        ..fixture.config()
+    });
+    assert_eq!(outcome.stats().files_organized, 1);
+    assert!(!fixture.output.join("temp").exists());
+}
+
+/// Options added on a later run must take effect for files an earlier run
+/// already placed.
+#[test]
+fn resumed_files_still_get_album_and_sidecar_copies() {
+    let fixture = Fixture::new(takeout_entries("Holiday", "IMG_0002.mp4", "photo two"));
+    let first = fixture.run(fixture.config());
+    assert_eq!(first.stats().files_organized, 1);
+    assert!(!fixture.output.join("Holiday").exists());
+
+    let second = fixture.run(AppConfig {
+        organize: OrganizeMode::DateAlbum,
+        copy_sidecars: true,
+        ..fixture.config()
+    });
+    let stats = second.stats();
+    assert_eq!(stats.resumed_skips, 1);
+    assert_eq!(stats.album_copies, 1);
+    assert_eq!(
+        std::fs::read_to_string(fixture.output.join("Holiday/IMG_0002.mp4")).unwrap(),
+        "photo two"
+    );
+    assert!(
+        fixture
+            .output
+            .join("2021/01/IMG_0002.mp4.supplemental-metadata.json")
+            .exists()
+    );
+
+    // A third run finds everything in place and adds nothing.
+    let third = fixture.run(AppConfig {
+        organize: OrganizeMode::DateAlbum,
+        copy_sidecars: true,
+        ..fixture.config()
+    });
+    assert_eq!(third.stats().album_copies, 0);
+    assert_eq!(third.stats().sidecars_copied, 0);
+}
+
+/// A partial file left by a killed run is removed, and never mistaken for a
+/// photo.
+#[test]
+fn stale_partial_files_are_removed_at_startup() {
+    let fixture = Fixture::new(takeout_entries(
+        "Photos from 2021",
+        "IMG_0001.mp4",
+        "photo one",
+    ));
+    let dir = fixture.output.join("2021/01");
+    std::fs::create_dir_all(&dir).unwrap();
+    let partial = dir.join(".gphotos-partial-4242-0");
+    std::fs::write(&partial, "half a pho").unwrap();
+
+    let outcome = fixture.run(fixture.config());
+    assert_eq!(outcome.stats().stale_partials_removed, 1);
+    assert!(!partial.exists());
+    assert_eq!(outcome.stats().files_organized, 1);
+}
+
+/// Two runs on one output directory would overwrite each other's manifest.
+#[test]
+fn a_second_run_on_a_locked_output_is_refused() {
+    let fixture = Fixture::new(takeout_entries(
+        "Photos from 2021",
+        "IMG_0001.mp4",
+        "photo one",
+    ));
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(fixture.output.join(app::LOCK_FILE_NAME))
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+
+    let error = app::run(fixture.config()).unwrap_err().to_string();
+    assert!(error.contains("Another run"), "{error}");
+
+    fs2::FileExt::unlock(&lock).unwrap();
+    drop(lock);
+    assert_eq!(fixture.run(fixture.config()).stats().files_organized, 1);
+}
+
+/// A file dated only by the time stored in the archive is placed, counted
+/// apart, and listed in the report so the user can check it.
+#[test]
+fn file_time_dated_media_is_counted_and_reported() {
+    let fixture = Fixture::new(Vec::new());
+    write_zip_at(
+        &fixture.input.join("takeout-20210101T000000Z-001.zip"),
+        &[(
+            "Takeout/Google Photos/Photos from 2015/scan.mp4".to_string(),
+            b"no sidecar".to_vec(),
+        )],
+        zip::DateTime::from_date_and_time(2015, 6, 15, 12, 0, 0).unwrap(),
+    );
+
+    let outcome = fixture.run(fixture.config());
+    assert_eq!(outcome.stats().file_time_dated, 1);
+    assert_eq!(outcome.stats().unknown_date, 0);
+    assert!(fixture.output.join("2015/06/scan.mp4").exists());
+    let report = report(&fixture);
+    assert!(report.contains("date-from-file-time"), "{report}");
+    // The report names the archive and the path inside it, not a scratch path.
+    assert!(
+        report.contains("takeout-20210101T000000Z-001.zip:Takeout/Google Photos"),
+        "{report}"
+    );
+}
+
+/// A ZIP entry flagged as a symlink must come out as a plain file.
+#[cfg(unix)]
+#[test]
+fn zip_symlink_entry_is_not_materialized_as_a_link() {
+    let root = TempDir::new().unwrap();
+    let archive = root.path().join("links.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+    zip.add_symlink(
+        "Takeout/link.jpg",
+        "/etc/passwd",
+        SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.finish().unwrap();
+
+    let extract_dir = root.path().join("scratch");
+    std::fs::create_dir(&extract_dir).unwrap();
+    takeout_helper_gphotos::archive::extract_single_archive(
+        &archive,
+        &extract_dir,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let extracted = extract_dir.join("Takeout/link.jpg");
+    let file_type = std::fs::symlink_metadata(&extracted).unwrap().file_type();
+    assert!(file_type.is_file(), "expected a regular file");
+    assert_eq!(std::fs::read_to_string(&extracted).unwrap(), "/etc/passwd");
+}
+
+/// A user who adds a missing archive part and runs again must get the benefit
+/// of the sidecar it holds: the photo is filed under its real date, and the
+/// copy the first run filed by file time is reported, not silently kept as
+/// the only one.
+#[test]
+fn sidecar_that_arrives_in_a_later_run_refiles_the_photo() {
+    let fixture = Fixture::new(Vec::new());
+    write_zip_at(
+        &fixture.input.join("takeout-20210101T000000Z-001.zip"),
+        &[(
+            "Takeout/Google Photos/Photos from 2021/IMG_0001.mp4".to_string(),
+            b"media".to_vec(),
+        )],
+        zip::DateTime::from_date_and_time(2015, 6, 15, 12, 0, 0).unwrap(),
+    );
+
+    let first = fixture.run(fixture.config());
+    assert_eq!(first.stats().file_time_dated, 1);
+    assert!(fixture.output.join("2015/06/IMG_0001.mp4").exists());
+
+    write_zip(
+        &fixture.input.join("takeout-20210101T000000Z-002.zip"),
+        &[(
+            "Takeout/Google Photos/Photos from 2021/IMG_0001.mp4.supplemental-metadata.json"
+                .to_string(),
+            format!(r#"{{"photoTakenTime": {{"timestamp": "{TAKEN_AT}"}}}}"#).into_bytes(),
+        )],
+    );
+
+    let second = fixture.run(fixture.config());
+    let stats = second.stats();
+    assert_eq!(stats.cross_part_pairs, 1);
+    assert_eq!(stats.resumed_skips, 0);
+    assert_eq!(stats.files_organized, 1);
+    assert_eq!(stats.superseded_copies, 1);
+    assert!(fixture.output.join("2021/01/IMG_0001.mp4").exists());
+    assert!(
+        fixture.output.join("2015/06/IMG_0001.mp4").exists(),
+        "the tool never deletes from the library"
+    );
+    let report = report(&fixture);
+    assert!(report.contains("superseded-copy"), "{report}");
+
+    // The third run settles on the sidecar-dated copy and changes nothing.
+    let third = fixture.run(fixture.config());
+    assert_eq!(third.stats().resumed_skips, 1);
+    assert_eq!(third.stats().files_organized, 0);
+    assert_eq!(third.stats().superseded_copies, 0);
+    assert_eq!(media_files(&fixture).len(), 2);
+}
+
+/// Two unpaired media files in different parts that both want the one sidecar
+/// a third part holds: neither may take it, whatever order the walk visits
+/// them in.
+#[test]
+fn one_sidecar_wanted_by_media_in_two_parts_is_left_unpaired() {
+    let media = |contents: &str| {
+        vec![(
+            "Takeout/Google Photos/Photos from 2021/IMG_0001.mp4".to_string(),
+            contents.as_bytes().to_vec(),
+        )]
+    };
+    let fixture = Fixture::new(media("first"));
+    write_zip(
+        &fixture.input.join("takeout-20210101T000000Z-002.zip"),
+        &[(
+            "Takeout/Google Photos/Photos from 2021/IMG_0001.mp4.supplemental-metadata.json"
+                .to_string(),
+            format!(r#"{{"photoTakenTime": {{"timestamp": "{TAKEN_AT}"}}}}"#).into_bytes(),
+        )],
+    );
+    write_zip(
+        &fixture.input.join("takeout-20210101T000000Z-003.zip"),
+        &media("third"),
+    );
+
+    let outcome = fixture.run(fixture.config());
+    let stats = outcome.stats();
+    assert_eq!(stats.cross_part_pairs, 0);
+    assert_eq!(stats.files_without_metadata, 2);
+    assert_eq!(stats.ambiguous_sidecar_media.len(), 2);
+    assert_eq!(stats.orphan_sidecars, 1);
 }

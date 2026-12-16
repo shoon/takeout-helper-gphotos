@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod archive;
+mod copy;
 pub mod dedup;
 pub mod exif;
 pub mod manifest;
@@ -32,7 +33,8 @@ pub fn request_shutdown() {
     SHUTDOWN.store(true, Ordering::SeqCst);
 }
 
-/// Install the Ctrl+C handler that sets [`SHUTDOWN`].
+/// Install the handler that sets [`SHUTDOWN`] on Ctrl+C and, through the
+/// `ctrlc` crate's `termination` feature, on SIGTERM and SIGHUP.
 ///
 /// Idempotent: the underlying `ctrlc` crate allows exactly one handler per
 /// process, so a second [`run`] in the same process (a test binary, or a
@@ -45,8 +47,16 @@ pub fn install_shutdown_handler() -> Result<(), ctrlc::Error> {
         return Ok(());
     }
     let result = ctrlc::set_handler(|| {
-        SHUTDOWN.store(true, Ordering::SeqCst);
-        progress::println("\nReceived Ctrl+C, initiating graceful shutdown...");
+        // A second signal means the user does not want to wait for the
+        // graceful path. Files in the library are published only when
+        // complete, and the next run removes any partial file left here.
+        if SHUTDOWN.swap(true, Ordering::SeqCst) {
+            progress::eprintln("\nSecond interrupt received, exiting now.");
+            std::process::exit(130);
+        }
+        progress::println(
+            "\nInterrupt received, stopping and saving progress. Press Ctrl+C again to exit at once.",
+        );
     });
     if result.is_err() {
         INSTALLED.store(false, Ordering::SeqCst);

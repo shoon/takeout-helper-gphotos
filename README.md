@@ -58,6 +58,9 @@ For a manual installation, download the latest build from
 Every release includes SHA-256 checksums, this README, the Apache license,
 project notices, third-party license texts, and the full documentation set.
 The binaries are not currently code signed; verify `SHA256SUMS.txt` before use.
+Releases built after 0.1.6 also carry a build provenance attestation, which you
+can check with
+`gh attestation verify <archive> --repo shoon/takeout-helper-gphotos`.
 
 ## Five-minute start
 
@@ -93,8 +96,10 @@ On Windows PowerShell, invoke the executable as
 `.\takeout-helper-gphotos.exe`; the flags are identical.
 
 Large exports need substantial temporary space. By default, extraction uses
-`<output>/temp`; plan for roughly twice the uncompressed library size on that
-volume, or use `--temp-dir` to place scratch data elsewhere.
+`<output>/temp`, and the tool then moves the extracted files into the library
+without copying them. Plan for the uncompressed library size on that volume,
+plus room for album copies. If you use `--temp-dir` to place scratch data on
+another volume, each volume needs the uncompressed library size.
 
 See [Getting started](docs/getting-started.md) for export preparation,
 installation, checksum verification, disk planning, and platform-specific
@@ -112,6 +117,8 @@ commands.
   into supported image formats using pure Rust.
 - Patches QuickTime `mvhd` dates in MP4, MOV, and M4V files through an atomic,
   verified temporary copy.
+- Pairs a photo with its sidecar when Google put the two in different archive
+  parts.
 - Organizes by `YYYY/MM`, album, a flat directory, or dated folders plus album
   copies.
 - Uses BLAKE3 content hashes to skip exact duplicates and resume interrupted
@@ -122,7 +129,8 @@ commands.
   files need attention.
 - Shows each processing stage and per-file work for long-running metadata,
   organization, and verification steps.
-- Stops cleanly on Ctrl+C while preserving the resume manifest and report.
+- Stops cleanly on Ctrl+C, SIGTERM, and SIGHUP while preserving the resume
+  manifest and report.
 
 ## Default output
 
@@ -181,9 +189,13 @@ The tool treats source data conservatively:
 - EXIF and video changes happen to extracted copies, then use verified atomic
   replacement;
 - output names are claimed atomically and existing files are never overwritten;
-- cross-filesystem copies are verified before the temporary source is removed;
-- resume data is written atomically and verification failures return a nonzero
-  exit status;
+- the tool gives an output its final name only after it has written the whole
+  file, so a killed run leaves no truncated photo in the library;
+- the tool deletes a corrupt or unwritable archive entry from scratch, reports
+  it, counts it as a failure, and still extracts the rest of the archive;
+- the tool locks the output directory, so a second run on it stops at once;
+- the tool writes resume data atomically and saves it every minute during a
+  run, and verification failures return a nonzero exit status;
 - oversized sidecar JSON is rejected before it can cause an unbounded memory
   allocation.
 

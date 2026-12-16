@@ -109,20 +109,23 @@ struct Args {
     /// Maximum uncompressed size per file (e.g., 100M, 10G, "200 GB")
     #[clap(
         long,
-        help = "Maximum uncompressed size per file (default 50G). A parse error aborts the run"
+        value_parser = size_argument,
+        help = "Maximum uncompressed size per file (default 50G). Units are binary: 1G is 1024^3 bytes"
     )]
     max_file_size: Option<String>,
 
     /// Maximum total uncompressed size per archive (e.g., 100M, 10G)
     #[clap(
         long,
-        help = "Maximum total uncompressed size per archive (default 100G). A parse error aborts the run"
+        value_parser = size_argument,
+        help = "Maximum total uncompressed size per archive (default 100G). Units are binary: 1G is 1024^3 bytes"
     )]
     max_archive_size: Option<String>,
 
     /// Maximum number of entries extracted from one archive
     #[clap(
         long,
+        value_parser = clap::value_parser!(u64).range(1..),
         help = "Maximum number of entries extracted from a single archive (default 100000)"
     )]
     max_files: Option<u64>,
@@ -157,7 +160,7 @@ struct Args {
     #[clap(
         long,
         short = 'j',
-        help = "Number of worker threads (default: one per logical CPU)"
+        help = "Number of worker threads (default: one per logical CPU). Try 2 when the output or scratch disk is a hard drive or a network share"
     )]
     jobs: Option<usize>,
 
@@ -236,6 +239,15 @@ struct Args {
         help = "IANA timezone (e.g. America/New_York) to render EXIF dates in. Default: each file's own zone, derived from its GPS coordinates, falling back to UTC"
     )]
     timezone: Option<chrono_tz::Tz>,
+}
+
+/// Validate a size flag while clap parses the command line, so a typo is a
+/// usage error (exit code 2) before the run touches anything. The text is
+/// kept as typed; [`app::run`] parses it again into bytes.
+fn size_argument(value: &str) -> Result<String, String> {
+    app::parse_size_string(value)
+        .map(|_| value.to_string())
+        .map_err(|e| e.to_string())
 }
 
 impl Args {

@@ -663,3 +663,63 @@ fn test_batch_counts_video_dates_and_falls_back_cleanly() {
     assert_eq!(fs::read(&plain).unwrap(), b"pretend video");
     assert_no_temp_files(dir.path());
 }
+
+/// A structurally broken HEIC must fail as an ordinary error. The vendored
+/// parser used to panic here, which took the whole run down.
+#[test]
+fn test_heic_without_iinf_box_is_an_error_not_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken.heic");
+    let mut bytes = std::fs::read("tests/fixtures/tiny.heic").unwrap();
+    for name in [&b"iinf"[..], &b"iref"[..]] {
+        while let Some(at) = bytes.windows(4).position(|w| w == name) {
+            bytes[at + 3] = b'x';
+        }
+    }
+    std::fs::write(&path, &bytes).unwrap();
+
+    let result = exif::write_metadata_to_file(&path, &metadata_with_timestamp());
+    assert!(result.is_err(), "expected an error, got {result:?}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        bytes,
+        "the file must be left as it was"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(leftovers.len(), 1, "temp file left behind: {leftovers:?}");
+}
+
+/// A file with only `creationTime` is filed by that date, so the embedded
+/// date must use it too.
+#[test]
+fn test_creation_time_is_embedded_when_photo_taken_time_is_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("photo.jpg");
+    std::fs::copy("tests/fixtures/tiny.jpg", &path).unwrap();
+    let metadata = PhotoMetadata {
+        creation_time: Some(Timestamp {
+            timestamp: Some("1609459200".to_string()),
+            formatted: None,
+        }),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        exif::write_metadata_to_file(&path, &metadata).unwrap(),
+        exif::ExifWriteOutcome::ExifWritten
+    );
+    assert_eq!(
+        read_string_tag(&path, &ExifTag::DateTimeOriginal(String::new())).as_deref(),
+        Some("2021:01:01 00:00:00")
+    );
+    assert_eq!(mtime_secs(&path), 1609459200);
+}
+
+#[test]
+fn test_escape_csv_field_neutralises_tab_and_carriage_return() {
+    assert_eq!(exif::escape_csv_field("\t=cmd"), "'\t=cmd");
+    assert_eq!(exif::escape_csv_field("\r=cmd"), "\"'\r=cmd\"");
+}

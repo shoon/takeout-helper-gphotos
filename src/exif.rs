@@ -48,6 +48,14 @@ const EXIF_WRITABLE_EXTENSIONS: &[&str] = &[
 /// rather than in EXIF.
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v"];
 
+/// Largest image the EXIF writer is asked to rewrite.
+///
+/// `little_exif` holds the whole file in memory, once per worker thread, so an
+/// unbounded size lets a few huge images (or one hostile archive entry named
+/// `x.png`) exhaust memory. Larger files keep their bytes and get a corrected
+/// modification time only.
+pub const MAX_EXIF_REWRITE_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Seconds between the QuickTime epoch (1904-01-01 UTC) and the Unix epoch.
 const QUICKTIME_EPOCH_OFFSET: i64 = 2_082_844_800;
 
@@ -107,6 +115,9 @@ pub struct ExifBatchSummary {
     pub failures: Vec<(PathBuf, String)>,
     /// Files not visited because a shutdown was requested part-way through.
     pub not_processed: usize,
+    /// Images larger than [`MAX_EXIF_REWRITE_BYTES`]. They are counted in
+    /// `mtime_only`; this lists them for the report.
+    pub too_large: Vec<PathBuf>,
 }
 
 impl ExifBatchSummary {
@@ -124,7 +135,7 @@ impl ExifBatchSummary {
 enum ItemOutcome {
     ExifWritten { fresh_block: bool },
     VideoDateWritten,
-    MtimeOnly,
+    MtimeOnly { too_large: Option<PathBuf> },
     SkippedNoMetadata,
     Failed(PathBuf, String),
     NotProcessed,
@@ -174,13 +185,21 @@ pub fn write_exif_metadata_batch_with_tz(
             let outcome = match pair {
                 MediaMetadataPair::WithMetadata(path, metadata, _) => {
                     let tz = resolve_timezone(metadata, tz_override);
-                    match write_metadata_to_file_detailed(path, metadata, tz) {
+                    // The parser runs on untrusted bytes. A panic inside it
+                    // must fail this one file, not unwind through the run.
+                    let written = crate::copy::catch_panic(|| {
+                        write_metadata_to_file_detailed(path, metadata, tz)
+                    })
+                    .unwrap_or_else(|panic| Err(ExifError::ExifWrite(panic)));
+                    match written {
                         Ok(result) => match result.outcome {
                             ExifWriteOutcome::ExifWritten => ItemOutcome::ExifWritten {
                                 fresh_block: result.fresh_exif_block,
                             },
                             ExifWriteOutcome::VideoDateWritten => ItemOutcome::VideoDateWritten,
-                            ExifWriteOutcome::MtimeOnly => ItemOutcome::MtimeOnly,
+                            ExifWriteOutcome::MtimeOnly => ItemOutcome::MtimeOnly {
+                                too_large: result.too_large.then(|| path.clone()),
+                            },
                         },
                         Err(e) => {
                             error!(
@@ -211,7 +230,10 @@ pub fn write_exif_metadata_batch_with_tz(
                 summary.fresh_exif_blocks += usize::from(fresh_block);
             }
             ItemOutcome::VideoDateWritten => summary.video_dates_written += 1,
-            ItemOutcome::MtimeOnly => summary.mtime_only += 1,
+            ItemOutcome::MtimeOnly { too_large } => {
+                summary.mtime_only += 1;
+                summary.too_large.extend(too_large);
+            }
             ItemOutcome::SkippedNoMetadata => summary.skipped_no_metadata += 1,
             ItemOutcome::Failed(path, reason) => summary.failures.push((path, reason)),
             ItemOutcome::NotProcessed => summary.not_processed += 1,
@@ -296,6 +318,8 @@ pub fn write_metadata_to_file_with_tz(
 struct DetailedWriteOutcome {
     outcome: ExifWriteOutcome,
     fresh_exif_block: bool,
+    /// The image was over [`MAX_EXIF_REWRITE_BYTES`] and was not rewritten.
+    too_large: bool,
 }
 
 fn write_metadata_to_file_detailed(
@@ -314,8 +338,16 @@ fn write_metadata_to_file_detailed(
     let mut outcome = ExifWriteOutcome::MtimeOnly;
     let mut fresh_exif_block = false;
     let mut exif_error: Option<ExifError> = None;
+    let too_large = is_supported_format(media_path)
+        && fs::metadata(media_path).is_ok_and(|meta| meta.len() > MAX_EXIF_REWRITE_BYTES);
 
-    if is_supported_format(media_path) {
+    if too_large {
+        warn!(
+            "{} is larger than {} bytes; leaving its contents as they are and setting only the modification time",
+            media_path.display(),
+            MAX_EXIF_REWRITE_BYTES
+        );
+    } else if is_supported_format(media_path) {
         match build_exif_metadata(media_path, metadata, tz) {
             Some(built) => match write_exif_atomically(media_path, &built.metadata) {
                 Ok(()) => {
@@ -383,16 +415,29 @@ fn write_metadata_to_file_detailed(
     Ok(DetailedWriteOutcome {
         outcome,
         fresh_exif_block,
+        too_large,
     })
 }
 
-/// The sidecar's `photoTakenTime` as a Unix timestamp, if it parses.
+/// The sidecar timestamp that dates this file: `photoTakenTime`, then
+/// `creationTime`. The organizer files by the same two fields in the same
+/// order, so the embedded date and the folder always agree.
+fn sidecar_timestamp(metadata: &PhotoMetadata) -> Option<&str> {
+    [&metadata.photo_taken_time, &metadata.creation_time]
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.timestamp.as_deref())
+        .find(|ts| {
+            ts.parse::<i64>()
+                .ok()
+                .and_then(|secs| chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0))
+                .is_some()
+        })
+}
+
+/// [`sidecar_timestamp`] as a Unix timestamp.
 fn photo_taken_unix(metadata: &PhotoMetadata) -> Option<i64> {
-    metadata
-        .photo_taken_time
-        .as_ref()
-        .and_then(|t| t.timestamp.as_ref())
-        .and_then(|ts| ts.parse::<i64>().ok())
+    sidecar_timestamp(metadata).and_then(|ts| ts.parse::<i64>().ok())
 }
 
 /// Build the in-memory EXIF metadata for a file, merging over whatever the file
@@ -407,11 +452,7 @@ fn build_exif_metadata(
     metadata: &PhotoMetadata,
     tz: Option<Tz>,
 ) -> Option<BuiltExifMetadata> {
-    let datetime = metadata
-        .photo_taken_time
-        .as_ref()
-        .and_then(|t| t.timestamp.as_ref())
-        .and_then(|ts| unix_to_exif_datetime_tz(ts, tz).ok());
+    let datetime = sidecar_timestamp(metadata).and_then(|ts| unix_to_exif_datetime_tz(ts, tz).ok());
 
     let description = metadata
         .description
@@ -567,32 +608,29 @@ fn altitude_rational(altitude: f64) -> uR64 {
 ///
 /// On any failure the original file is left byte-for-byte untouched.
 fn write_exif_atomically(media_path: &Path, exif_metadata: &Metadata) -> Result<(), ExifError> {
-    let temp_path = temp_sibling_path(media_path)?;
+    // The guard removes the candidate on every exit that does not rename it
+    // into place: an error, or a panic inside the parser.
+    let temp = TempSibling(temp_sibling_path(media_path)?);
 
     // Copy preserves permissions, so the renamed file keeps the original mode.
-    if let Err(e) = fs::copy(media_path, &temp_path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(ExifError::Io(e));
-    }
+    fs::copy(media_path, &temp.0)?;
 
-    let result = exif_metadata
-        .write_to_file(&temp_path)
-        .map_err(|e| ExifError::ExifWrite(e.to_string()))
-        .and_then(|()| verify_media_file(&temp_path));
+    exif_metadata
+        .write_to_file(&temp.0)
+        .map_err(|e| ExifError::ExifWrite(e.to_string()))?;
+    verify_media_file(&temp.0)?;
 
-    match result {
-        Ok(()) => match fs::rename(&temp_path, media_path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = fs::remove_file(&temp_path);
-                Err(ExifError::Io(e))
-            }
-        },
-        Err(e) => {
-            // Original untouched; drop the damaged candidate.
-            let _ = fs::remove_file(&temp_path);
-            Err(e)
-        }
+    // After a successful rename the guard's removal finds nothing to remove.
+    fs::rename(&temp.0, media_path)?;
+    Ok(())
+}
+
+/// A temporary sibling file, removed when dropped.
+struct TempSibling(PathBuf);
+
+impl Drop for TempSibling {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -994,9 +1032,7 @@ pub fn set_file_modification_time(
     }
 
     // Try to set file system modification time based on photo_taken_time
-    if let Some(photo_taken_time) = &metadata.photo_taken_time
-        && let Some(timestamp_str) = &photo_taken_time.timestamp
-    {
+    if let Some(timestamp_str) = sidecar_timestamp(metadata) {
         // Parse the timestamp as UTC DateTime
         let timestamp = timestamp_str
             .parse::<i64>()
@@ -1154,9 +1190,9 @@ pub fn resolve_timezone(metadata: &PhotoMetadata, override_tz: Option<Tz>) -> Op
 ///
 /// Quotes any field containing a delimiter, quote, `\n` **or `\r`**,
 /// and neutralises spreadsheet formula injection by prefixing a `'` to fields
-/// that start with `=`, `+`, `-` or `@`.
+/// that start with `=`, `+`, `-`, `@`, a tab or a carriage return.
 pub fn escape_csv_field(field: &str) -> String {
-    let sanitized = if field.starts_with(['=', '+', '-', '@']) {
+    let sanitized = if field.starts_with(['=', '+', '-', '@', '\t', '\r']) {
         format!("'{}", field)
     } else {
         field.to_string()

@@ -24,6 +24,7 @@ runtime.
 | `metadata.rs` | Media discovery, sidecar indexing, parsing, validation |
 | `exif.rs` | Image EXIF, timezone resolution, QuickTime timestamps, atomic replacement |
 | `organizer.rs` | Date resolution, layouts, atomic placement, albums, sidecars, hashing |
+| `copy.rs` | Shared copy loop, panic containment, terminal-safe text |
 | `manifest.rs` | Resume state and atomic persistence |
 | `dedup.rs` | Shared BLAKE3 identity implementation |
 | `verify.rs` | Manifest target verification |
@@ -91,8 +92,22 @@ released source with two dependency-only changes:
 - `quick-xml` 0.37.5 to 0.42.0; and
 - `paste` 1.0.15 to its maintained successor, `pastey` 0.2.3.
 
-The only source changes are the two macro import paths, a small XMP parser API
-adaptation for `quick-xml` 0.42, and rustfmt normalization.
+The dependency update needed these source changes: the two macro import paths,
+a small XMP parser API adaptation for `quick-xml` 0.42, and rustfmt
+normalization.
+
+The vendored copy also carries three hardening patches for malformed input,
+each marked with a `Local patch` comment:
+
+- `heif/boxes/meta.rs` returns an error when a HEIC file has no `iinf` box,
+  where the release panics;
+- `ifd/mod.rs` checks a tag's declared byte count against the remaining input
+  before it allocates; and
+- `webp/vec.rs` and `webp/file.rs` check a RIFF chunk's declared length against
+  the remaining input before they allocate.
+
+`exif.rs` also runs every parser call inside `catch_unwind`, so a panic in a
+path these patches do not cover fails one file and not the run.
 Original Apache and MIT licenses, README, copyright headers, and upstream
 repository metadata are retained. Project tests cover JPEG, PNG, HEIC, XMP
 preservation paths, timezone tags, malformed-file behavior, and atomic writes.
