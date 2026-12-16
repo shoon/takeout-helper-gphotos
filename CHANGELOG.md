@@ -67,6 +67,11 @@ All notable changes to this project will be documented here. Releases follow
 - Show bytes written and elapsed time during extraction.
 - Grant `contents: write` only to the publish job of the release workflow, and
   attach build provenance attestations to release archives.
+- Update chrono to 0.4.46, rand to 0.10.5, serde to 1.0.230, and filetime to
+  0.2.30, and refresh third-party notices.
+- Set and read file modification times with the standard library. filetime
+  0.2.30 deprecates the functions the project used; filetime remains only as a
+  dependency of tar.
 
 ## [0.1.6] - 2026-12-11
 

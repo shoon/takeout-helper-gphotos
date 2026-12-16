@@ -479,13 +479,8 @@ fn test_mtime_is_propagated_to_output_copy() {
 
     let outcome = organize_single_file(pair, out_dir.path(), &HashMap::new()).unwrap();
 
-    let meta = std::fs::metadata(&outcome.destination).unwrap();
-    let mtime = filetime::FileTime::from_last_modification_time(&meta);
-    assert_eq!(
-        mtime.unix_seconds(),
-        1609459200,
-        "output copy must carry the photo's date"
-    );
+    let mtime = takeout_helper_gphotos::mtime_unix(&outcome.destination).unwrap();
+    assert_eq!(mtime, 1609459200, "output copy must carry the photo's date");
 }
 
 /// The batch entry point reports organized / duplicates / undated / failures.

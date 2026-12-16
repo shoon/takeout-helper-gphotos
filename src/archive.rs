@@ -8,7 +8,6 @@
 //! apply to bytes written rather than declared sizes. One bad entry does not
 //! abort an otherwise valid archive, and a partly written entry is deleted.
 
-use filetime::FileTime;
 use flate2::read::GzDecoder;
 use indicatif::{ProgressBar, ProgressStyle};
 use log::{debug, info, warn};
@@ -536,8 +535,8 @@ fn check_shutdown(index: usize) -> Result<(), ArchiveError> {
     Ok(())
 }
 
-/// Convert a zip entry timestamp (MS-DOS, no timezone) into a [`FileTime`].
-fn zip_datetime_to_filetime(dt: &zip::DateTime) -> Option<FileTime> {
+/// Convert a zip entry timestamp (MS-DOS, no timezone) into Unix seconds.
+fn zip_datetime_to_unix(dt: &zip::DateTime) -> Option<i64> {
     let date = chrono::NaiveDate::from_ymd_opt(
         i32::from(dt.year()),
         u32::from(dt.month()),
@@ -548,7 +547,7 @@ fn zip_datetime_to_filetime(dt: &zip::DateTime) -> Option<FileTime> {
         u32::from(dt.minute()),
         u32::from(dt.second()),
     )?;
-    Some(FileTime::from_unix_time(naive.and_utc().timestamp(), 0))
+    Some(naive.and_utc().timestamp())
 }
 
 /// Open a brand-new output file for an archive entry, never truncating one
@@ -638,9 +637,9 @@ fn create_archive_batch_dir(base: &Path) -> Result<PathBuf, ArchiveError> {
 ///
 /// Failures are logged, never fatal - a wrong mtime is far better than a lost
 /// photo.
-fn apply_mtime(path: &Path, mtime: Option<FileTime>) {
+fn apply_mtime(path: &Path, mtime: Option<i64>) {
     if let Some(mtime) = mtime
-        && let Err(e) = filetime::set_file_mtime(path, mtime)
+        && let Err(e) = crate::copy::set_mtime_unix(path, mtime, 0)
     {
         debug!(
             "Could not set modification time on {}: {}",
@@ -1023,7 +1022,7 @@ fn extract_zip_inner(
         let mtime = entry
             .last_modified()
             .as_ref()
-            .and_then(zip_datetime_to_filetime);
+            .and_then(zip_datetime_to_unix);
 
         // Enforce the per-file limit against bytes actually written, not the
         // attacker-declared size in the header.
@@ -1208,7 +1207,7 @@ fn extract_tgz_inner(
             .header()
             .mtime()
             .ok()
-            .map(|secs| FileTime::from_unix_time(secs as i64, 0));
+            .and_then(|secs| i64::try_from(secs).ok());
 
         // A tar stream cannot resynchronise after a read error, so that still
         // ends the archive. Errors creating the output file cost one entry.

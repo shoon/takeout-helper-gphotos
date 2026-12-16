@@ -70,6 +70,7 @@ pub use archive::{
     ArchiveError, ArchiveGroup, ExtractionSummary, create_temp_directory, detect_split_archives,
     find_archive_files,
 };
+pub use copy::{mtime_unix, set_mtime_unix};
 pub use dedup::compute_file_hash;
 pub use exif::{ExifBatchSummary, ExifError, escape_csv_field, unix_to_exif_datetime};
 pub use manifest::{MANIFEST_FILE_NAME, Manifest, ManifestEntry, load_manifest, save_manifest};
