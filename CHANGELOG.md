@@ -5,6 +5,8 @@ All notable changes to this project will be documented here. Releases follow
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
 - Publish each library file under its final name only when it is complete. The
   organizer writes to a hidden `.gphotos-partial-*` file first, so a killed run
   can no longer leave a truncated photo that later runs keep. The next run
