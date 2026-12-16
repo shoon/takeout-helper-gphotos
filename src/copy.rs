@@ -8,7 +8,10 @@
 //! disk is not), a prompt reaction to a shutdown request in the middle of a
 //! multi-gigabyte file, and a content hash taken from the bytes in flight.
 
+use std::fs;
 use std::io::{self, Read, Write};
+use std::path::Path;
+use std::time::{Duration, UNIX_EPOCH};
 
 /// Buffer size for the copy loop. Large enough for blake3's wide SIMD paths.
 const COPY_BUFFER_BYTES: usize = 256 * 1024;
@@ -71,6 +74,43 @@ pub(crate) fn copy_stream<R: Read + ?Sized, W: Write + ?Sized>(
 
     writer.flush().map_err(CopyError::Write)?;
     Ok(total)
+}
+
+/// Set a file's modification time to `seconds` (plus `nanos`) since the Unix
+/// epoch. Times before 1970 are negative.
+///
+/// Uses only `std`, through a handle opened for writing, which every platform
+/// accepts for changing timestamps. A time the platform cannot represent is
+/// an error, never a panic: archive entries supply these values.
+pub fn set_mtime_unix(path: &Path, seconds: i64, nanos: u32) -> io::Result<()> {
+    let unrepresentable = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("modification time {seconds} is out of range"),
+        )
+    };
+    let whole = Duration::from_secs(seconds.unsigned_abs());
+    let time = if seconds >= 0 {
+        UNIX_EPOCH.checked_add(whole)
+    } else {
+        UNIX_EPOCH.checked_sub(whole)
+    }
+    .and_then(|time| time.checked_add(Duration::from_nanos(u64::from(nanos))))
+    .ok_or_else(unrepresentable)?;
+
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_modified(time)
+}
+
+/// A file's modification time in whole seconds since the Unix epoch.
+pub fn mtime_unix(path: &Path) -> io::Result<i64> {
+    let modified = fs::metadata(path)?.modified()?;
+    Ok(match modified.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_secs() as i64,
+        Err(before) => -(before.duration().as_secs() as i64),
+    })
 }
 
 /// Run `work`, converting a panic into an error message.
@@ -151,6 +191,21 @@ mod tests {
             copy_stream(&mut [1u8, 2, 3].as_slice(), &mut FailingWriter, None),
             Err(CopyError::Write(_))
         ));
+    }
+
+    #[test]
+    fn mtime_roundtrips_including_before_1970_and_never_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, "x").unwrap();
+        for seconds in [1_434_369_600i64, 0, -86_400] {
+            set_mtime_unix(&path, seconds, 0).unwrap();
+            assert_eq!(mtime_unix(&path).unwrap(), seconds);
+        }
+        // Extreme values come from archive headers. Whether the platform can
+        // store them varies; what matters is that they never panic.
+        let _ = set_mtime_unix(&path, i64::MAX, 999_999_999);
+        let _ = set_mtime_unix(&path, i64::MIN, 0);
     }
 
     #[test]

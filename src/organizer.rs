@@ -1296,8 +1296,9 @@ fn copy_sidecar(
 
 /// Best-effort mtime propagation; a failure here is logged, not fatal.
 fn set_file_mtime(path: &Path, date: &DateTime<Utc>) {
-    let ft = filetime::FileTime::from_unix_time(date.timestamp(), date.timestamp_subsec_nanos());
-    if let Err(e) = filetime::set_file_mtime(path, ft) {
+    if let Err(e) =
+        crate::copy::set_mtime_unix(path, date.timestamp(), date.timestamp_subsec_nanos())
+    {
         warn!(
             "Failed to set modification time on {}: {}",
             path.display(),
@@ -2124,12 +2125,11 @@ pub fn generate_unique_filename(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use filetime::FileTime;
     use std::fs;
     use tempfile::TempDir;
 
     fn set_mtime(path: &Path, unix: i64) {
-        filetime::set_file_mtime(path, FileTime::from_unix_time(unix, 0)).unwrap();
+        crate::copy::set_mtime_unix(path, unix, 0).unwrap();
     }
 
     /// A media pair without metadata must resolve to the file's *own* mtime.

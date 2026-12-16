@@ -395,8 +395,7 @@ fn test_zip_entry_mtime_is_preserved() {
     archive::extract_single_archive(&archive_path, &extract_dir, None, None, None).unwrap();
 
     let extracted = extract_dir.join("IMG_0001.jpg");
-    let mtime =
-        filetime::FileTime::from_last_modification_time(&std::fs::metadata(&extracted).unwrap());
+    let mtime = takeout_helper_gphotos::mtime_unix(&extracted).unwrap();
 
     let expected = chrono::NaiveDate::from_ymd_opt(2015, 6, 24)
         .unwrap()
@@ -406,8 +405,7 @@ fn test_zip_entry_mtime_is_preserved() {
         .timestamp();
 
     assert_eq!(
-        mtime.unix_seconds(),
-        expected,
+        mtime, expected,
         "extracted file should carry the zip entry's timestamp, not 'now'"
     );
 }
@@ -426,9 +424,8 @@ fn test_tar_entry_mtime_is_preserved() {
     archive::extract_single_tgz_archive(&archive_path, &extract_dir, None, None, None).unwrap();
 
     let extracted = extract_dir.join("IMG_0002.jpg");
-    let mtime =
-        filetime::FileTime::from_last_modification_time(&std::fs::metadata(&extracted).unwrap());
-    assert_eq!(mtime.unix_seconds(), mtime_secs as i64);
+    let mtime = takeout_helper_gphotos::mtime_unix(&extracted).unwrap();
+    assert_eq!(mtime, mtime_secs as i64);
 }
 
 #[test]

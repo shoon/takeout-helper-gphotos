@@ -1038,19 +1038,8 @@ pub fn set_file_modification_time(
             .parse::<i64>()
             .map_err(|_| ExifError::InvalidTimestamp)?;
 
-        // Convert to DateTime<Utc> first to make timezone handling explicit
-        let datetime_utc = chrono::DateTime::<chrono::Utc>::from_timestamp(timestamp, 0)
-            .ok_or(ExifError::InvalidTimestamp)?;
-
-        // Convert to SystemTime (this correctly represents the UTC time)
-        let system_time = datetime_utc.into();
-
         // Set file modification time
-        filetime::set_file_mtime(
-            media_path,
-            filetime::FileTime::from_system_time(system_time),
-        )
-        .map_err(ExifError::Io)?;
+        crate::copy::set_mtime_unix(media_path, timestamp, 0).map_err(ExifError::Io)?;
 
         debug!(
             "Successfully set modification time for {}",
@@ -1271,7 +1260,7 @@ mod tests {
     }
 
     fn mtime_secs(path: &Path) -> i64 {
-        filetime::FileTime::from_last_modification_time(&fs::metadata(path).unwrap()).unix_seconds()
+        crate::copy::mtime_unix(path).unwrap()
     }
 
     /// The regression test for #20: `little_exif` rewrites the file, so the
