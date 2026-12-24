@@ -1527,7 +1527,7 @@ Apache License 2.0
 ================================================================================
 
 Used by:
-- takeout-helper-gphotos 0.2.0 (https://github.com/shoon/takeout-helper-gphotos)
+- takeout-helper-gphotos 0.2.1 (https://github.com/shoon/takeout-helper-gphotos)
 - little_exif 0.6.23+security.1 (https://github.com/TechnikTobi/little_exif)
 
 License text:
@@ -2602,7 +2602,7 @@ Apache License 2.0
 ================================================================================
 
 Used by:
-- takeout-helper-gphotos 0.2.0 (https://github.com/shoon/takeout-helper-gphotos)
+- takeout-helper-gphotos 0.2.1 (https://github.com/shoon/takeout-helper-gphotos)
 
 License text:
 
@@ -3237,7 +3237,7 @@ Apache License 2.0
 ================================================================================
 
 Used by:
-- ctrlc 3.5.2 (https://github.com/Detegr/rust-ctrlc.git)
+- ctrlc 3.5.4 (https://github.com/Detegr/rust-ctrlc.git)
 
 License text:
 
@@ -3695,7 +3695,7 @@ Used by:
 - regex-syntax 0.8.11 (https://github.com/rust-lang/regex)
 - regex 1.13.1 (https://github.com/rust-lang/regex)
 - rustix 1.1.4 (https://github.com/bytecodealliance/rustix)
-- tar 0.4.46 (https://github.com/composefs/tar-rs)
+- tar 0.4.47 (https://github.com/composefs/tar-rs)
 - tempfile 3.27.0 (https://github.com/Stebalien/tempfile)
 - unicode-width 0.2.2 (https://github.com/unicode-rs/unicode-width)
 - xattr 1.6.1 (https://github.com/Stebalien/xattr)
@@ -4763,7 +4763,7 @@ Used by:
 - constant_time_eq 0.6.1 (https://codeberg.org/cesarb/constant_time_eq)
 - dispatch2 0.3.1 (https://github.com/madsmtm/objc2)
 - itoa 1.0.18 (https://github.com/dtolnay/itoa)
-- libc 0.2.189 (https://github.com/rust-lang/libc)
+- libc 0.2.192 (https://github.com/rust-lang/libc)
 - miniz_oxide 0.9.1 (https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide)
 - num-conv 0.2.2 (https://github.com/jhpratt/num-conv)
 - pastey 0.2.3 (https://github.com/as1100k/pastey)
@@ -5785,7 +5785,7 @@ MIT License
 
 Used by:
 - geometry-rs 0.5.1 (https://github.com/ringsaturn/geometry-rs)
-- tzf-rs 2.3.0 (https://github.com/ringsaturn/tzf-rs)
+- tzf-rs 2.3.1 (https://github.com/ringsaturn/tzf-rs)
 
 License text:
 
@@ -6081,7 +6081,7 @@ Used by:
 - jiff-core 0.1.0 (https://github.com/BurntSushi/jiff)
 - jiff 0.2.35 (https://github.com/BurntSushi/jiff)
 - memchr 2.8.3 (https://github.com/BurntSushi/memchr)
-- walkdir 2.5.0 (https://github.com/BurntSushi/walkdir)
+- walkdir 3.1.1 (https://github.com/BurntSushi/walkdir)
 
 License text:
 
