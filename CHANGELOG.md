@@ -5,6 +5,14 @@ All notable changes to this project will be documented here. Releases follow
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-24
+
+- Update walkdir to 3.1.1, which walks directories relative to open parent
+  directories, so a folder renamed or swapped for a symbolic link mid-scan can
+  no longer redirect it.
+- Update tar to 0.4.47, ctrlc to 3.5.4, tzf-rs to 2.3.1 and libc to 0.2.192.
+- Refresh third-party notices for the updated dependency set.
+
 ## [0.2.0] - 2026-12-16
 
 - Publish each library file under its final name only when it is complete. The
